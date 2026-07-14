@@ -2,3 +2,11 @@
 session_locale.session
 .venv
 __pycache__
+.agent
+.pytest_cache
+.tests
+credentials.json
+test_scroll.py
+test_openrouter.py
+test_zalando.py
+tests
