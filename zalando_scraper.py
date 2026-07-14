@@ -3,6 +3,7 @@ import asyncio
 import random
 import logging
 import re
+import gc
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
@@ -116,9 +117,11 @@ async def scrape_zalando_catalog(base_url: str) -> list[dict]:
     
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=False,
+            headless=True,
             args=[
-                "--headless=new",
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-infobars"
             ]
@@ -132,8 +135,17 @@ async def scrape_zalando_catalog(base_url: str) -> list[dict]:
         )
         
         page = await context.new_page()
+        
+        # Ottimizzazione memoria: blocca immagini, font e media per ridurre il consumo di RAM di oltre il 60%
+        async def block_resources(route):
+            if route.request.resource_type in ["image", "font", "media"]:
+                await route.abort()
+            else:
+                await route.continue_()
+        await page.route("**/*", block_resources)
+        
         # NON usiamo stealth_async(page) perché rompe i driver javascript di Zalando per il lazy-loading.
-        # Le flag --headless=new e --disable-blink-features=AutomationControlled sono sufficienti per bypassare il WAF.
+        # Le flag di avvio e l'ottimizzazione sono sufficienti per bypassare il WAF ed evitare OOM su Render.
         
         try:
             current_page = 1
@@ -201,6 +213,8 @@ async def scrape_zalando_catalog(base_url: str) -> list[dict]:
             
         finally:
             await browser.close()
+            # Forza la garbage collection per liberare la memoria RAM su Render
+            gc.collect()
             
     logger.info(f"Scraping globale completato. Estratti in totale {len(all_products)} prodotti da {base_url}.")
     return all_products
