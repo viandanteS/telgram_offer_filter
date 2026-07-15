@@ -100,7 +100,7 @@ def parse_html(html_content: str, base_url: str = "https://www.zalando.it") -> l
             discount_percentage = 0
             
         # Filtriamo via i prodotti non in saldo (es. pubblicità o errori di Zalando)
-        if discount_percentage < 50:
+        if discount_percentage < 55:
             continue
             
         products.append({

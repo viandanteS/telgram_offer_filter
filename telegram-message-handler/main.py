@@ -113,8 +113,10 @@ async def message_worker():
             logger.error(f"Errore worker: {e}")
 
 async def new_message_handler(event):
+    logger.info(f"📥 EVENTO RICEVUTO in chat_id: {event.chat_id}")
     testo_crudo = event.message.message
     if not testo_crudo:
+        logger.info("  -> Scartato silenziosamente: il messaggio non contiene testo.")
         return
 
     if event.message.entities:
@@ -146,7 +148,12 @@ async def main():
     start_web_server()
     asyncio.create_task(message_worker())
     await client.start()
-    logger.info("Gestore Messaggi Telegram avviato con successo!")
+    
+    # Sincronizza la cache locale per assicurarsi di ricevere gli update dei gruppi
+    logger.info("Sincronizzazione dialoghi in corso...")
+    await client.get_dialogs()
+    logger.info("Gestore Messaggi Telegram avviato con successo e in ascolto!")
+    
     await client.run_until_disconnected()
 
 if __name__ == '__main__':
