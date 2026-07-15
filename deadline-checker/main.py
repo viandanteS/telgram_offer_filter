@@ -26,7 +26,7 @@ try:
 except (ValueError, TypeError):
     pass 
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
+client = None
 
 async def check_expirations_job():
     logger.info("Avvio del job pianificato di controllo scadenze Google Sheets...")
@@ -45,6 +45,8 @@ async def check_expirations_job():
         logger.error(f"Errore durante il job di controllo scadenze: {e}")
 
 async def main():
+    global client
+    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
     start_web_server()
     await client.start()
     logger.info("Client Telethon avviato! In ascolto...")

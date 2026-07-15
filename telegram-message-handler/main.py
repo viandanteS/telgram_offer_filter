@@ -29,7 +29,7 @@ except ValueError:
 
 ALLOWED_DOMAINS = ["amazon", "amzn", "amzlink", "zalando"]
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
+client = None
 message_queue = asyncio.Queue()
 recent_sent_products = collections.deque(maxlen=30)
 
@@ -112,7 +112,6 @@ async def message_worker():
         except Exception as e:
             logger.error(f"Errore worker: {e}")
 
-@client.on(events.NewMessage(incoming=True))
 async def new_message_handler(event):
     testo_crudo = event.message.message
     if not testo_crudo:
@@ -141,6 +140,9 @@ async def new_message_handler(event):
 
 
 async def main():
+    global client
+    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
+    client.add_event_handler(new_message_handler, events.NewMessage(incoming=True))
     start_web_server()
     asyncio.create_task(message_worker())
     await client.start()

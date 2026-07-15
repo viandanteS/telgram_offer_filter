@@ -28,7 +28,7 @@ try:
 except (ValueError, TypeError):
     pass 
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
+client = None
 
 async def scrape_zalando_job():
     logger.info("Avvio del job pianificato di scraping Zalando...")
@@ -98,6 +98,8 @@ async def scrape_zalando_job():
     await asyncio.to_thread(sync_zalando_db, all_scraped_products)
 
 async def main():
+    global client
+    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, catch_up=True)
     start_web_server()
     await client.start()
     logger.info("Client Telethon avviato per Zalando Scraper!")
