@@ -148,12 +148,7 @@ async def main():
     start_web_server()
     asyncio.create_task(message_worker())
     await client.start()
-    
-    # Sincronizza la cache locale per assicurarsi di ricevere gli update dei gruppi
-    logger.info("Sincronizzazione dialoghi in corso...")
-    await client.get_dialogs()
     logger.info("Gestore Messaggi Telegram avviato con successo e in ascolto!")
-    
     await client.run_until_disconnected()
 
 if __name__ == '__main__':
