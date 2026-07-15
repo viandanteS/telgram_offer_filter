@@ -1,0 +1,14 @@
+# Ambienti
+.env
+__pycache__/
+.venv/
+venv/
+*.pyc
+
+# Credenziali Google
+credentials.json
+*.json
+
+# Sessioni Telethon
+*.session
+*.session-journal

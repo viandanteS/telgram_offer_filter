@@ -35,6 +35,8 @@ def parse_html(html_content: str, base_url: str = "https://www.zalando.it") -> l
             continue
         href = link_tag.get("href")
         link = urljoin(base_url, href) if href else None
+        if link:
+            link = link.split('?')[0]
         if not link:
             continue
             
@@ -97,6 +99,10 @@ def parse_html(html_content: str, base_url: str = "https://www.zalando.it") -> l
             discounted_price = unique_prices[0]
             discount_percentage = 0
             
+        # Filtriamo via i prodotti non in saldo (es. pubblicità o errori di Zalando)
+        if discount_percentage < 50:
+            continue
+            
         products.append({
             "title": title or "Prodotto senza titolo",
             "link": link,
@@ -117,8 +123,9 @@ async def scrape_zalando_catalog(base_url: str) -> list[dict]:
     
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=True,
+            headless=False,
             args=[
+                "--headless=new",
                 "--disable-dev-shm-usage",
                 "--no-sandbox",
                 "--disable-gpu",
@@ -181,14 +188,14 @@ async def scrape_zalando_catalog(base_url: str) -> list[dict]:
                 html_content = await page.content()
                 products = parse_html(html_content)
                 
-                if not products:
-                    logger.info(f"Nessun prodotto trovato a pagina {current_page}. Salvo html per debug in zalando_debug.html.")
-                    try:
-                        with open("zalando_debug.html", "w", encoding="utf-8") as f:
-                            f.write(html_content)
-                    except Exception as e:
-                        logger.error(f"Errore salvataggio html: {e}")
-                    break
+                # if not products:
+                #     logger.info(f"Nessun prodotto trovato a pagina {current_page}. Salvo html per debug in zalando_debug.html.")
+                #     try:
+                #         with open("zalando_debug.html", "w", encoding="utf-8") as f:
+                #             f.write(html_content)
+                #     except Exception as e:
+                #         logger.error(f"Errore salvataggio html: {e}")
+                #     break
                     
                 # Zalando potrebbe reindirizzare a pagina 1 se p supera il limite.
                 # Controlliamo se stiamo scaricando esattamente gli stessi prodotti della pagina precedente

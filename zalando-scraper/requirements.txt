@@ -1,0 +1,8 @@
+telethon==1.33.1
+gspread==6.0.0
+google-auth==2.27.0
+python-dotenv==1.0.1
+apscheduler==3.10.4
+playwright==1.42.0
+playwright-stealth==1.0.6
+beautifulsoup4==4.12.3

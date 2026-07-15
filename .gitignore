@@ -1,12 +1,24 @@
+# Ambienti
 .env
-session_locale.session
-.venv
-__pycache__
-.agent
-.pytest_cache
-.tests
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Credenziali e Chiavi
 credentials.json
+*.json
+
+# Sessioni Telethon (globale)
+*.session
+*.session-journal
+
+# Altro
+.agent/
+.pytest_cache/
+.tests/
+tests/
 test_scroll.py
 test_openrouter.py
 test_zalando.py
-tests
+test_z.py

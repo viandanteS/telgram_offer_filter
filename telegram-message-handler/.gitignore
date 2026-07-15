@@ -1,0 +1,10 @@
+# Ambienti
+.env
+__pycache__/
+.venv/
+venv/
+*.pyc
+
+# Sessioni Telethon
+*.session
+*.session-journal
