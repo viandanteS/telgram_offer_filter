@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import re
+import asyncio
 from typing import List, Dict, Any
 import httpx
 from dotenv import load_dotenv
@@ -133,7 +134,15 @@ async def extract_offers(text: str) -> List[Dict[str, Any]]:
                     })
                     
                 return validated_offers
-                
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 429:
+                    logger.warning(
+                        f"Modello {current_model} limitato (429). "
+                        "Attendo 2 secondi prima del fallback..."
+                    )
+                    await asyncio.sleep(2)
+                continue
+
             except Exception as e:
                 logger.warning(f"Modello {current_model} fallito ({e}). Tento il prossimo fallback se disponibile...")
                 continue
