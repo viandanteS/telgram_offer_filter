@@ -12,6 +12,7 @@ from llm_extractor import (
     LLMExtractionFailedError,
     LLMExtractor,
     ModelCooldownTracker,
+    classify_429_response,
     parse_discount,
     parse_llm_json,
     parse_price,
@@ -262,3 +263,163 @@ async def test_http_client_manager_recovers_from_stale_connection():
     assert resp.status_code == 200
     assert attempt == 2
     await manager.close()
+
+
+def test_classify_429_response_upstream_rpm_and_rpd():
+    now_epoch = 1_700_000_000.0
+
+    resp_upstream = httpx.Response(
+        429,
+        json={
+            "error": {
+                "message": "Provider returned error: temporarily rate-limited upstream",
+                "metadata": {"provider_name": "Google AI Studio"},
+            }
+        },
+    )
+    kind_u, reset_u, detail_u = classify_429_response(resp_upstream, now_epoch=now_epoch)
+    assert kind_u == "upstream"
+    assert reset_u is None
+    assert "Google AI Studio" in detail_u
+
+    resp_rpm = httpx.Response(
+        429,
+        json={
+            "error": {
+                "message": "Rate limit exceeded: free-models-per-min",
+                "metadata": {
+                    "limit_source": "openrouter_free_tier_per_minute",
+                    "headers": {"X-RateLimit-Reset": str(int((now_epoch + 18) * 1000))},
+                },
+            }
+        },
+    )
+    kind_m, reset_m, _ = classify_429_response(resp_rpm, now_epoch=now_epoch)
+    assert kind_m == "global_rpm"
+    assert reset_m == pytest.approx(18.0, abs=0.5)
+
+    resp_rpd = httpx.Response(
+        429,
+        json={
+            "error": {
+                "message": "Rate limit exceeded: free-models-per-day",
+                "metadata": {
+                    "limit_source": "openrouter_free_tier_daily",
+                    "headers": {"X-RateLimit-Reset": str(int((now_epoch + 3600) * 1000))},
+                },
+            }
+        },
+    )
+    kind_d, reset_d, _ = classify_429_response(resp_rpd, now_epoch=now_epoch)
+    assert kind_d == "daily_rpd"
+    assert reset_d == pytest.approx(3600.0, abs=0.5)
+
+
+@pytest.mark.asyncio
+async def test_llm_extractor_global_rpm_skips_other_free_models_and_daily_rpd_allows_paid_floor():
+    import time
+
+    called_models: list[str] = []
+    now = 500.0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        called_models.append(model)
+        if model == "m1:free":
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "Rate limit exceeded: free-models-per-min",
+                        "metadata": {
+                            "limit_source": "openrouter_free_tier_per_minute",
+                            "headers": {"X-RateLimit-Reset": str(int((time.time() + 15) * 1000))},
+                        },
+                    }
+                },
+            )
+        if model == "m2:free":
+            raise AssertionError("m2:free non dovrebbe essere chiamato dopo blocco RPM globale!")
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"offers": []}'}}]})
+
+    transport = httpx.MockTransport(handler)
+    http_mgr = HttpClientManager()
+    http_mgr._build_client = lambda: httpx.AsyncClient(transport=transport)  # type: ignore[method-assign]
+
+    # Caso 1: solo modelli :free -> m1 prende global_rpm, m2:free viene saltato subito!
+    settings_free = make_test_settings(primary_model="m1:free", fallback_models=["m2:free"])
+    cooldown = ModelCooldownTracker(clock=lambda: now)
+    extractor_free = LLMExtractor(
+        settings=settings_free,
+        offer_filter=OfferFilter(RuntimeState.from_settings(settings_free)),
+        link_resolver=LinkResolver(),
+        stats=DailyStats(),
+        http_manager=http_mgr,
+        cooldown_tracker=cooldown,
+    )
+
+    with pytest.raises(LLMExtractionFailedError) as exc_info:
+        await extractor_free.extract_offers("batch")
+    assert called_models == ["m1:free"]
+    assert 12.0 <= exc_info.value.retry_after <= 16.0
+    assert "free-pool (RPM)" in cooldown.active_cooldowns()
+    await extractor_free.close()
+
+    # Caso 2: daily_rpd su :free + modello floor a pagamento -> salta gli altri :free e usa il paid!
+    called_models.clear()
+    now += 100.0  # scade il blocco RPM precedente
+
+    def handler_rpd(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        called_models.append(model)
+        if model == "m1:free":
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "Rate limit exceeded: free-models-per-day",
+                        "metadata": {
+                            "limit_source": "openrouter_free_tier_daily",
+                            "headers": {"X-RateLimit-Reset": str(int((time.time() + 7200) * 1000))},
+                        },
+                    }
+                },
+            )
+        if model == "m2:free":
+            raise AssertionError("m2:free non dovrebbe essere chiamato dopo blocco RPD giornaliero!")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"offers": [{"product_name": "Nike Paid Floor", "full_price": 100.0, "discounted_price": 40.0, "discount_percentage": 60, "brand": "Nike", "link": "https://www.amazon.it/dp/B012345678"}]}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    http_mgr2 = HttpClientManager()
+    http_mgr2._build_client = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_rpd))  # type: ignore[method-assign]
+    settings_hybrid = make_test_settings(
+        primary_model="m1:free",
+        fallback_models=["m2:free", "openai/gpt-4o-mini"],
+    )
+    cooldown2 = ModelCooldownTracker(clock=lambda: now)
+    extractor_hybrid = LLMExtractor(
+        settings=settings_hybrid,
+        offer_filter=OfferFilter(RuntimeState.from_settings(settings_hybrid)),
+        link_resolver=LinkResolver(),
+        stats=DailyStats(),
+        http_manager=http_mgr2,
+        cooldown_tracker=cooldown2,
+    )
+
+    offers = await extractor_hybrid.extract_offers("batch")
+    assert len(offers) == 1
+    assert called_models == ["m1:free", "openai/gpt-4o-mini"]
+    assert "free-pool (RPD giornaliero)" in cooldown2.active_cooldowns()
+    await extractor_hybrid.close()

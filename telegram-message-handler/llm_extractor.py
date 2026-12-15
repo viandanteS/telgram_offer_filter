@@ -52,8 +52,84 @@ SYSTEM_PROMPT = (
 )
 
 
+def is_free_model(model: str) -> bool:
+    """Ritorna True se lo slug appartiene al pool gratuito di OpenRouter."""
+    return model.endswith(":free") or model == "openrouter/free"
+
+
+def classify_429_response(
+    response: httpx.Response,
+    *,
+    now_epoch: float | None = None,
+) -> tuple[str, float | None, str]:
+    """
+    Classifica una risposta HTTP 429 di OpenRouter in:
+    - `daily_rpd`: limite giornaliero esaurito (50 o 1000 RPD su `:free`)
+    - `global_rpm`: limite globale al minuto (20 RPM su `:free`)
+    - `upstream`: congestione del singolo modello/provider upstream
+    Ritorna `(kind, reset_seconds, detail)`.
+    """
+    now = time.time() if now_epoch is None else now_epoch
+    message = ""
+    limit_source = ""
+    provider_name = ""
+    meta_headers: dict[str, Any] = {}
+
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+            metadata = err.get("metadata")
+            if isinstance(metadata, dict):
+                limit_source = str(metadata.get("limit_source") or "")
+                provider_name = str(metadata.get("provider_name") or "")
+                headers_obj = metadata.get("headers")
+                if isinstance(headers_obj, dict):
+                    meta_headers = headers_obj
+
+    combined = f"{limit_source} {message}".lower()
+    if any(tok in combined for tok in ("free-models-per-day", "per-day", "daily")):
+        kind = "daily_rpd"
+    elif any(tok in combined for tok in ("free-models-per-min", "per-min", "per_minute")):
+        kind = "global_rpm"
+    else:
+        kind = "upstream"
+
+    reset_seconds: float | None = None
+    raw_reset = (
+        meta_headers.get("X-RateLimit-Reset")
+        or meta_headers.get("x-ratelimit-reset")
+        or response.headers.get("X-RateLimit-Reset")
+    )
+    if raw_reset is not None:
+        try:
+            reset_ts = float(str(raw_reset).strip())
+            if reset_ts > 1e11:
+                reset_ts /= 1000.0
+            if reset_ts > 0:
+                reset_seconds = max(1.0, reset_ts - now)
+        except ValueError:
+            reset_seconds = None
+
+    if reset_seconds is None:
+        reset_seconds = _parse_retry_after(response.headers.get("Retry-After"))
+
+    if message:
+        prefix = limit_source or provider_name or "openrouter"
+        detail = f"{prefix}: {message}"
+    else:
+        detail = (response.text or "rate limited").replace("\n", " ")
+
+    return kind, reset_seconds, detail[:200]
+
+
 class ModelCooldownTracker:
-    """Gestisce il cooldown ciclico sui 429 (2s -> 4s -> 8s -> 16s -> 32s -> 2s) e quarantena 404."""
+    """Gestisce cooldown ciclico upstream (2-4-8-16-32->2), limiti free-pool OpenRouter e quarantena 404."""
 
     def __init__(
         self,
@@ -65,6 +141,8 @@ class ModelCooldownTracker:
         self._clock = clock
         self._state: dict[str, tuple[int, float, str]] = {}
         self._transient_fail_count: int = 0
+        self._free_pool_until: float = 0.0
+        self._free_pool_reason: str | None = None
 
     def record_429(self, model: str) -> float:
         entry = self._state.get(model)
@@ -80,6 +158,23 @@ class ModelCooldownTracker:
         self._state[model] = (1, cooldown_until, "404")
         return duration
 
+    def record_free_pool_limit(self, kind: str, wait_seconds: float) -> float:
+        """Blocca temporaneamente tutti i modelli `:free` su limite RPM/RPD di OpenRouter."""
+        wait = max(1.0, wait_seconds)
+        self._free_pool_until = self._clock() + wait
+        self._free_pool_reason = kind
+        return wait
+
+    def remaining_free_pool_cooldown(self) -> float:
+        if self._free_pool_until <= 0.0:
+            return 0.0
+        rem = self._free_pool_until - self._clock()
+        if rem <= 0.0:
+            self._free_pool_until = 0.0
+            self._free_pool_reason = None
+            return 0.0
+        return rem
+
     def next_transient_wait(self) -> float:
         """Backoff ciclico (2-4-8-16-32 -> 2) per fallimenti transitori non-429."""
         delay = self._steps[self._transient_fail_count % len(self._steps)]
@@ -89,45 +184,66 @@ class ModelCooldownTracker:
     def record_success(self, model: str) -> None:
         self._state.pop(model, None)
         self._transient_fail_count = 0
+        if is_free_model(model):
+            self._free_pool_until = 0.0
+            self._free_pool_reason = None
 
     def remaining_cooldown(self, model: str) -> float:
         entry = self._state.get(model)
-        if entry is None:
-            return 0.0
-        _, cooldown_until, _ = entry
-        return max(0.0, cooldown_until - self._clock())
+        model_rem = max(0.0, entry[1] - self._clock()) if entry is not None else 0.0
+        pool_rem = self.remaining_free_pool_cooldown() if is_free_model(model) else 0.0
+        return max(model_rem, pool_rem)
 
     def min_retry_wait(self, models: list[str]) -> float:
         """Tempo minimo di attesa prima di poter ritentare almeno un modello non-404."""
         now = self._clock()
-        waits_429: list[float] = []
+        pool_rem = self.remaining_free_pool_cooldown()
+        candidate_waits: list[float] = []
         all_quarantined_404 = bool(models)
 
         for model in models:
             entry = self._state.get(model)
-            if entry is None or entry[1] <= now:
-                all_quarantined_404 = False
+            is_404 = entry is not None and entry[2] == "404" and entry[1] > now
+            if is_404:
                 continue
-            _, until, reason = entry
-            if reason == "429":
-                all_quarantined_404 = False
-                waits_429.append(max(0.1, until - now))
-            elif reason != "404":
-                all_quarantined_404 = False
 
-        if waits_429:
-            return min(waits_429)
+            all_quarantined_404 = False
+            model_wait = 0.0
+            if entry is not None and entry[2] == "429" and entry[1] > now:
+                model_wait = max(0.1, entry[1] - now)
+
+            if is_free_model(model) and pool_rem > 0.0:
+                if self._free_pool_reason == "daily_rpd":
+                    pool_wait = min(max(5.0, pool_rem), 300.0)
+                else:
+                    pool_wait = min(max(1.0, pool_rem), 65.0)
+                model_wait = max(model_wait, pool_wait)
+
+            if model_wait > 0.0:
+                candidate_waits.append(model_wait)
+
+        if candidate_waits:
+            return min(candidate_waits)
         if all_quarantined_404:
             return self._steps[-1]
         return self.next_transient_wait()
 
     def active_cooldowns(self) -> dict[str, float]:
         now = self._clock()
-        return {
+        active = {
             model: round(until - now, 1)
             for model, (_, until, _) in self._state.items()
             if until > now
         }
+        pool_rem = self.remaining_free_pool_cooldown()
+        if pool_rem > 0.0:
+            label = (
+                "free-pool (RPD giornaliero)"
+                if self._free_pool_reason == "daily_rpd"
+                else "free-pool (RPM)"
+            )
+            active[label] = round(pool_rem, 1)
+        return active
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
@@ -388,6 +504,9 @@ class LLMExtractor:
         }
 
         for current_model in ready_models:
+            if self._cooldown.remaining_cooldown(current_model) > 0.0:
+                continue
+
             payload = dict(base_payload)
             payload["model"] = current_model
             if _supports_json_object_format(current_model):
@@ -423,12 +542,44 @@ class LLMExtractor:
                 status = exc.response.status_code
                 if status == 429:
                     self._stats.record_llm_429()
-                    delay = self._cooldown.record_429(current_model)
-                    logger.warning(
-                        "Modello %s limitato (HTTP 429). Cooldown %.1fs, passo al fallback...",
-                        current_model,
-                        delay,
-                    )
+                    kind, reset_secs, detail = classify_429_response(exc.response)
+                    if kind == "daily_rpd":
+                        wait = (
+                            min(max(60.0, reset_secs), 86400.0)
+                            if reset_secs is not None
+                            else 3600.0
+                        )
+                        self._cooldown.record_free_pool_limit("daily_rpd", wait)
+                        logger.error(
+                            "Quota giornaliera free OpenRouter esaurita su %s (%s). "
+                            "Blocco modelli :free per %.0fs.",
+                            current_model,
+                            detail,
+                            wait,
+                        )
+                    elif kind == "global_rpm":
+                        wait = (
+                            min(max(2.0, reset_secs), 65.0)
+                            if reset_secs is not None
+                            else self._cooldown.next_transient_wait()
+                        )
+                        self._cooldown.record_free_pool_limit("global_rpm", wait)
+                        logger.warning(
+                            "Limite RPM globale free OpenRouter su %s (%s). "
+                            "Pausa modelli :free per %.1fs.",
+                            current_model,
+                            detail,
+                            wait,
+                        )
+                    else:
+                        delay = self._cooldown.record_429(current_model)
+                        logger.warning(
+                            "Modello %s limitato upstream (HTTP 429: %s). "
+                            "Cooldown %.1fs, passo al fallback...",
+                            current_model,
+                            detail,
+                            delay,
+                        )
                     continue
 
                 self._stats.record_llm_error()
