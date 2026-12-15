@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -44,7 +44,7 @@ SYSTEM_PROMPT = (
 
 
 class ModelCooldownTracker:
-    """Gestisce il cooldown esponenziale sui 429 per singolo modello (5s -> 50s -> 300s)."""
+    """Gestisce il cooldown esponenziale sui 429 (5s -> 50s -> 300s) e la quarantena sui 404."""
 
     def __init__(
         self,
@@ -59,6 +59,7 @@ class ModelCooldownTracker:
         self._max_delay = max_delay
         self._clock = clock
         self._state: dict[str, tuple[int, float]] = {}
+        self._global_consecutive_429: int = 0
 
     def record_429(self, model: str, retry_after: float | None = None) -> float:
         consecutive, _ = self._state.get(model, (0, 0.0))
@@ -70,8 +71,29 @@ class ModelCooldownTracker:
         self._state[model] = (consecutive, cooldown_until)
         return delay
 
+    def record_404(self, model: str, duration: float = 21600.0) -> float:
+        """Mette in quarantena prolungata (default 6h) i modelli dismessi (HTTP 404)."""
+        cooldown_until = self._clock() + max(60.0, duration)
+        self._state[model] = (1, cooldown_until)
+        return duration
+
+    def next_global_429_wait(self, retry_after: float | None = None) -> float:
+        """Calcola il backoff globale sui 429 consecutivi tra modelli/tentativi (5s -> 50s -> 300s)."""
+        self._global_consecutive_429 += 1
+        delay = min(
+            self._max_delay,
+            self._base_delay * (self._factor ** (self._global_consecutive_429 - 1)),
+        )
+        if retry_after is not None and retry_after > delay:
+            delay = min(retry_after, 600.0)
+        return delay
+
+    def record_global_success(self) -> None:
+        self._global_consecutive_429 = 0
+
     def record_success(self, model: str) -> None:
         self._state.pop(model, None)
+        self._global_consecutive_429 = 0
 
     def remaining_cooldown(self, model: str) -> float:
         entry = self._state.get(model)
@@ -212,6 +234,7 @@ class LLMExtractor:
         stats: DailyStats,
         http_manager: HttpClientManager | None = None,
         cooldown_tracker: ModelCooldownTracker | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._settings = settings
         self._offer_filter = offer_filter
@@ -219,6 +242,7 @@ class LLMExtractor:
         self._stats = stats
         self._http_manager = http_manager or HttpClientManager(timeout=30.0)
         self._cooldown = cooldown_tracker or ModelCooldownTracker()
+        self._sleep = sleep_fn
 
     @property
     def cooldown_tracker(self) -> ModelCooldownTracker:
@@ -326,15 +350,15 @@ class LLMExtractor:
             min_wait, earliest_model = min(waits, key=lambda pair: pair[0])
             if min_wait <= 55.0:
                 logger.warning(
-                    "Tutti i modelli in cooldown 429; attendo %.1fs per riprovare %s.",
+                    "Tutti i modelli in cooldown; attendo %.1fs per riprovare %s.",
                     min_wait,
                     earliest_model,
                 )
-                await asyncio.sleep(min_wait)
+                await self._sleep(min_wait)
                 ready_models = [earliest_model]
             else:
                 logger.warning(
-                    "Tutti i modelli in cooldown 429 prolungato (min %.1fs). Salto il batch.",
+                    "Tutti i modelli in cooldown prolungato (min %.1fs). Salto il batch.",
                     min_wait,
                 )
                 return []
@@ -353,7 +377,7 @@ class LLMExtractor:
         }
 
         idx = 0
-        single_retry_done = False
+        waited_429_retries = 0
         while idx < len(ready_models):
             current_model = ready_models[idx]
             payload = dict(base_payload)
@@ -385,6 +409,7 @@ class LLMExtractor:
 
                 parsed_items = parse_llm_json(content)
                 self._cooldown.record_success(current_model)
+                self._cooldown.record_global_success()
                 return await self._normalize_and_validate(parsed_items)
 
             except httpx.HTTPStatusError as exc:
@@ -392,31 +417,39 @@ class LLMExtractor:
                 if status == 429:
                     self._stats.record_llm_429()
                     retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
-                    delay = self._cooldown.record_429(current_model, retry_after=retry_after)
-                    logger.warning(
-                        "Modello %s limitato (HTTP 429). Cooldown impostato a %.1fs.",
-                        current_model,
-                        delay,
-                    )
-                    has_next = idx + 1 < len(ready_models)
-                    if not has_next and not single_retry_done and delay <= 5.0:
-                        single_retry_done = True
-                        logger.info(
-                            "Nessun fallback disponibile; attendo %.1fs e ritento %s.",
-                            delay,
+                    self._cooldown.record_429(current_model, retry_after=retry_after)
+                    wait_delay = self._cooldown.next_global_429_wait(retry_after=retry_after)
+
+                    if waited_429_retries < 2 and wait_delay <= 55.0:
+                        waited_429_retries += 1
+                        logger.warning(
+                            "Modello %s limitato (HTTP 429). Attendo %.1fs prima del prossimo tentativo...",
                             current_model,
+                            wait_delay,
                         )
-                        await asyncio.sleep(delay)
+                        await self._sleep(wait_delay)
+                        if idx + 1 < len(ready_models):
+                            idx += 1
                         continue
-                else:
-                    self._stats.record_llm_error()
-                    body_snippet = (exc.response.text or "")[:300].replace("\n", " ")
-                    logger.error(
-                        "Modello %s fallito con HTTP %d: %s",
+
+                    logger.warning(
+                        "Modello %s limitato (HTTP 429, backoff %.1fs). Limite attese nel batch raggiunto, interrompo.",
                         current_model,
-                        status,
-                        body_snippet,
+                        wait_delay,
                     )
+                    break
+
+                self._stats.record_llm_error()
+                body_snippet = (exc.response.text or "")[:300].replace("\n", " ")
+                logger.error(
+                    "Modello %s fallito con HTTP %d: %s",
+                    current_model,
+                    status,
+                    body_snippet,
+                )
+                if status == 404:
+                    self._cooldown.record_404(current_model)
+                    logger.warning("Modello %s messo in quarantena per 6h (HTTP 404).", current_model)
             except Exception as exc:
                 self._stats.record_llm_error()
                 logger.warning(

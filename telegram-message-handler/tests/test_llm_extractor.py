@@ -133,6 +133,10 @@ async def test_llm_extractor_recalculates_clickbait_discount_and_sets_temperatur
 @pytest.mark.asyncio
 async def test_llm_extractor_429_triggers_cooldown_and_fallback():
     called_models: list[str] = []
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -171,19 +175,76 @@ async def test_llm_extractor_429_triggers_cooldown_and_fallback():
         stats=stats,
         http_manager=http_mgr,
         cooldown_tracker=cooldown,
+        sleep_fn=fake_sleep,
     )
 
     offers = await extractor.extract_offers("batch 1")
     assert len(offers) == 1
     assert called_models == ["primary/free", "fallback/model-b"]
+    assert sleeps == [5.0]
     assert stats.llm_rate_limits_429 == 1
     assert cooldown.remaining_cooldown("primary/free") > 0.0
 
     # Seconda chiamata: primary/free è in cooldown -> salta direttamente al fallback!
     called_models.clear()
+    sleeps.clear()
     offers2 = await extractor.extract_offers("batch 2")
     assert len(offers2) == 1
     assert called_models == ["fallback/model-b"]
+    assert sleeps == []
+
+    await extractor.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_extractor_consecutive_429_backoff_5s_then_50s_and_404_quarantine():
+    called_models: list[str] = []
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        called_models.append(model)
+        if model == "dead/model:free":
+            return httpx.Response(404, text="model removed")
+        return httpx.Response(429, text="rate limited")
+
+    transport = httpx.MockTransport(handler)
+    http_mgr = HttpClientManager()
+    http_mgr._build_client = lambda: httpx.AsyncClient(transport=transport)  # type: ignore[method-assign]
+
+    settings = make_test_settings(
+        primary_model="dead/model:free",
+        fallback_models=["m1:free", "m2:free", "m3:free"],
+    )
+    state = RuntimeState.from_settings(settings)
+    stats = DailyStats()
+    cooldown = ModelCooldownTracker()
+    extractor = LLMExtractor(
+        settings=settings,
+        offer_filter=OfferFilter(state),
+        link_resolver=LinkResolver(),
+        stats=stats,
+        http_manager=http_mgr,
+        cooldown_tracker=cooldown,
+        sleep_fn=fake_sleep,
+    )
+
+    offers = await extractor.extract_offers("batch 1")
+    assert offers == []
+    # dead/model:free -> 404 (0s sleep, quarantena 6h), m1 -> 429 (attende 5s), m2 -> 429 (attende 50s), m3 -> 429 (stop)
+    assert called_models == ["dead/model:free", "m1:free", "m2:free", "m3:free"]
+    assert sleeps == [5.0, 50.0]
+    assert cooldown.remaining_cooldown("dead/model:free") > 20000.0
+
+    # Batch successivo: dead/model:free è in quarantena -> non viene più chiamato
+    called_models.clear()
+    sleeps.clear()
+    await extractor.extract_offers("batch 2")
+    assert "dead/model:free" not in called_models
 
     await extractor.close()
 
