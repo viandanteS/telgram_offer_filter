@@ -76,6 +76,11 @@ class Settings:
     max_batch_chars: int
     max_queue_size: int
     dedup_ttl_seconds: int
+    groq_api_key: str = ""
+    groq_primary_model: str = "openai/gpt-oss-120b"
+    groq_fallback_models: list[str] = field(
+        default_factory=lambda: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    )
 
     def validate_required(self) -> None:
         """Verifica la presenza delle credenziali obbligatorie all'avvio."""
@@ -86,8 +91,8 @@ class Settings:
             missing.append("API_HASH")
         if not self.session_string:
             missing.append("SESSION_STRING")
-        if not self.openrouter_api_key:
-            missing.append("OPENROUTER_API_KEY")
+        if not self.groq_api_key and not self.openrouter_api_key:
+            missing.append("GROQ_API_KEY o OPENROUTER_API_KEY")
 
         if missing:
             raise ValueError(
@@ -131,6 +136,39 @@ def load_settings(
     min_discount = _parse_int(os.getenv("MIN_DISCOUNT_PERCENT"), 50)
     min_discount = max(0, min(99, min_discount))
 
+    raw_groq_primary = os.getenv("GROQ_PRIMARY_MODEL", "").strip()
+    raw_groq_fallbacks_env = os.getenv("GROQ_FALLBACK_MODELS")
+    raw_groq_fallbacks = _parse_csv_preserve_case(raw_groq_fallbacks_env or "")
+    raw_groq_models = _parse_csv_preserve_case(os.getenv("GROQ_MODELS", ""))
+
+    if raw_groq_primary:
+        groq_primary_model = raw_groq_primary
+        if raw_groq_fallbacks_env is not None or raw_groq_models:
+            groq_fallback_models = list(
+                dict.fromkeys(
+                    [
+                        *raw_groq_fallbacks,
+                        *[m for m in raw_groq_models if m != groq_primary_model],
+                    ]
+                )
+            )
+        else:
+            groq_fallback_models = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    elif raw_groq_models:
+        groq_primary_model = raw_groq_models[0]
+        groq_fallback_models = list(
+            dict.fromkeys(
+                [m for m in [*raw_groq_models[1:], *raw_groq_fallbacks] if m != groq_primary_model]
+            )
+        )
+    else:
+        groq_primary_model = "openai/gpt-oss-120b"
+        groq_fallback_models = (
+            raw_groq_fallbacks
+            if raw_groq_fallbacks_env is not None
+            else ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+        )
+
     return Settings(
         api_id=api_id,
         api_hash=os.getenv("API_HASH", "").strip(),
@@ -138,6 +176,9 @@ def load_settings(
         destination_group=_parse_destination_group(os.getenv("DESTINATION_GROUP")),
         admin_username=admin_username,
         admin_user_id=admin_user_id,
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        groq_primary_model=groq_primary_model,
+        groq_fallback_models=groq_fallback_models,
         openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
         primary_model=os.getenv("PRIMARY_MODEL", "openrouter/free").strip() or "openrouter/free",
         fallback_models=_parse_csv_preserve_case(os.getenv("FALLBACK_MODELS", "")),

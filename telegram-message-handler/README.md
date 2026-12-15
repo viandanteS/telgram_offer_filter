@@ -14,9 +14,10 @@ Microservizio asincrono per il monitoraggio in tempo reale di canali Telegram di
 3. **Filtro e Deduplicazione (`filters.py`, `deduplicator.py`)**:
    - Matching con word-boundary (`\b`) su `KEYWORDS` e `BLACK_LIST` escludendo gli URL.
    - Deduplicazione in-memory con TTL (24h) pre-LLM (ASIN/product key e hash testo) e post-LLM (con supporto nomi brevi).
-4. **Estrazione LLM resiliente (`llm_extractor.py`, `http_client.py`)**:
+4. **Estrazione LLM multi-provider resiliente (`llm_extractor.py`, `http_client.py`)**:
+   - **Groq (primario)** con rotazione automatica sui modelli free (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`) e **OpenRouter (fallback)** con auto-classificazione `429` (`upstream` 2-4-8-16-32s, `global_rpm`, `daily_rpd`) e quarantena `404`.
    - Connection pool HTTP condiviso con rigenerazione automatica su connessioni stantie.
-   - `temperature=0.0`, schema JSON coerente (`{"offers": [...]}`), ricalcolo matematico dello sconto su prezzi validi e cooldown esponenziale sui `429` (`5s -> 50s -> 300s`).
+   - `temperature=0.0`, schema JSON coerente (`{"offers": [...]}`) e ricalcolo matematico dello sconto su prezzi validi.
 5. **Comandi Admin privati (`admin_commands.py`, `stats.py`)**:
    - Comandi accettati esclusivamente in chat privata da `ADMIN_USERNAME` (default `@jiinchuuriki95`): `/status`, `/stats`, `/pause`, `/play`, `/keywords`, `/addkw`, `/delkw`, `/addbl`, `/delbl`, `/min_discount`, `/help`.
 6. **Healthcheck reale e Watchdog (`keep_alive_server.py`, `main.py`)**:
@@ -25,13 +26,14 @@ Microservizio asincrono per il monitoraggio in tempo reale di canali Telegram di
 ## Requisiti
 - Python 3.10+ (consigliato 3.12)
 - Credenziali Telegram (`API_ID`, `API_HASH`, `SESSION_STRING`)
-- Credenziali API di OpenRouter (`OPENROUTER_API_KEY`)
+- Almeno un provider LLM configurato (`GROQ_API_KEY` primario e/o `OPENROUTER_API_KEY` fallback)
 
 ## Configurazione
 Copia `.env.example` in `.env` e compila le variabili richieste:
 - `API_ID`, `API_HASH`, `SESSION_STRING`
 - `DESTINATION_GROUP` (es. `-5158189522`)
 - `ADMIN_USERNAME` (default `jiinchuuriki95`) e opzionale `ADMIN_USER_ID`
+- `GROQ_API_KEY`, `GROQ_PRIMARY_MODEL`, `GROQ_FALLBACK_MODELS`
 - `OPENROUTER_API_KEY`, `PRIMARY_MODEL`, `FALLBACK_MODELS`, `LLM_TEMPERATURE`
 - `KEYWORDS`, `BLACK_LIST`, `MIN_DISCOUNT_PERCENT`
 - `AMAZON_AFFILIATE_TAG` (opzionale)

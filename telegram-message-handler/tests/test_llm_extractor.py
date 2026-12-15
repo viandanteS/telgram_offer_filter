@@ -9,11 +9,14 @@ from filters import OfferFilter
 from http_client import HttpClientManager
 from link_resolver import LinkResolver
 from llm_extractor import (
+    GROQ_URL,
+    OPENROUTER_URL,
     LLMExtractionFailedError,
     LLMExtractor,
     ModelCooldownTracker,
     classify_429_response,
     parse_discount,
+    parse_duration_seconds,
     parse_llm_json,
     parse_price,
 )
@@ -180,7 +183,7 @@ async def test_llm_extractor_429_triggers_immediate_fallback_and_2s_cooldown():
     assert len(offers) == 1
     assert called_models == ["primary/free", "fallback/model-b"]
     assert stats.llm_rate_limits_429 == 1
-    assert cooldown.remaining_cooldown("primary/free") == 2.0
+    assert cooldown.remaining_cooldown("openrouter:primary/free") == 2.0
 
     # Seconda chiamata entro 2s: primary/free è in cooldown -> salta direttamente al fallback!
     called_models.clear()
@@ -232,7 +235,7 @@ async def test_llm_extractor_all_429_cycles_2_4_8_16_32_2_and_quarantines_404():
         now += exc_info.value.retry_after
 
     assert observed_waits == [2.0, 4.0, 8.0, 16.0, 32.0, 2.0]
-    assert cooldown.remaining_cooldown("dead/model:free") > 20000.0
+    assert cooldown.remaining_cooldown("openrouter:dead/model:free") > 20000.0
     # dead/model:free chiamato solo al primo giro poi quarantena 6h
     assert called_models.count("dead/model:free") == 1
 
@@ -423,3 +426,126 @@ async def test_llm_extractor_global_rpm_skips_other_free_models_and_daily_rpd_al
     assert called_models == ["m1:free", "openai/gpt-4o-mini"]
     assert "free-pool (RPD giornaliero)" in cooldown2.active_cooldowns()
     await extractor_hybrid.close()
+
+
+def test_parse_duration_seconds_and_settings_validation():
+    assert parse_duration_seconds("2m59.56s") == pytest.approx(179.56, abs=0.01)
+    assert parse_duration_seconds("1h5m") == pytest.approx(3900.0, abs=0.01)
+    assert parse_duration_seconds("500ms") == pytest.approx(0.5, abs=0.01)
+    assert parse_duration_seconds("12") == pytest.approx(12.0, abs=0.01)
+    assert parse_duration_seconds(None) is None
+
+    # Valido con solo Groq
+    s_groq = make_test_settings(groq_api_key="gsk_test", openrouter_api_key="")
+    s_groq.validate_required()
+
+    # Valido con solo OpenRouter
+    s_or = make_test_settings(groq_api_key="", openrouter_api_key="sk-or-test")
+    s_or.validate_required()
+
+    # Invalido se mancano entrambe le chiavi
+    s_none = make_test_settings(groq_api_key="", openrouter_api_key="")
+    with pytest.raises(ValueError, match="GROQ_API_KEY o OPENROUTER_API_KEY"):
+        s_none.validate_required()
+
+
+@pytest.mark.asyncio
+async def test_groq_primary_rotates_on_daily_rpd_and_falls_back_to_openrouter():
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        calls.append((url, model))
+
+        if url == GROQ_URL:
+            assert body.get("response_format") == {"type": "json_object"}
+            if model == "openai/gpt-oss-120b":
+                return httpx.Response(
+                    429,
+                    headers={
+                        "x-ratelimit-remaining-requests": "0",
+                        "x-ratelimit-reset-requests": "1h30m",
+                    },
+                    json={"error": {"message": "Rate limit reached for requests per day (RPD)"}},
+                )
+            if model == "qwen/qwen3.8-27b":
+                if len([c for c in calls if c[1] == "qwen/qwen3.8-27b"]) == 1:
+                    # Primo batch: risponde 200 OK ma segnala 0 richieste rimaste oggi -> rotazione proattiva
+                    return httpx.Response(
+                        200,
+                        headers={
+                            "x-ratelimit-remaining-requests": "0",
+                            "x-ratelimit-reset-requests": "2h",
+                        },
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": '{"offers": [{"product_name": "Nike Groq OK", "full_price": 100.0, "discounted_price": 40.0, "discount_percentage": 60, "brand": "Nike", "link": "https://www.amazon.it/dp/B09V3KXJPB"}]}'
+                                    }
+                                }
+                            ]
+                        },
+                    )
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached for RPD"}})
+
+        # Fallback OpenRouter
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"offers": [{"product_name": "Columbia OpenRouter Fallback", "full_price": 200.0, "discounted_price": 80.0, "discount_percentage": 60, "brand": "Columbia", "link": "https://www.amazon.it/dp/B08N5WRWNW"}]}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    http_mgr = HttpClientManager()
+    http_mgr._build_client = lambda: httpx.AsyncClient(transport=transport)  # type: ignore[method-assign]
+
+    settings = make_test_settings(
+        groq_api_key="gsk_fake",
+        groq_primary_model="openai/gpt-oss-120b",
+        groq_fallback_models=["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+        openrouter_api_key="sk_or_fake",
+        primary_model="nvidia/nemotron-3.5-super-vl:free",
+        fallback_models=[],
+    )
+    now = 1000.0
+    cooldown = ModelCooldownTracker(clock=lambda: now)
+    extractor = LLMExtractor(
+        settings=settings,
+        offer_filter=OfferFilter(RuntimeState.from_settings(settings)),
+        link_resolver=LinkResolver(),
+        stats=DailyStats(),
+        http_manager=http_mgr,
+        cooldown_tracker=cooldown,
+    )
+
+    # Batch 1: gpt-oss-120b ha finito le 100 RPD -> ruota subito su qwen/qwen3.8-27b (OpenRouter NON toccato)
+    offers1 = await extractor.extract_offers("batch 1")
+    assert len(offers1) == 1
+    assert offers1[0]["product_name"] == "Nike Groq OK"
+    assert calls == [
+        (GROQ_URL, "openai/gpt-oss-120b"),
+        (GROQ_URL, "qwen/qwen3.8-27b"),
+    ]
+    assert cooldown.remaining_cooldown("groq:openai/gpt-oss-120b") > 5000.0
+    assert cooldown.remaining_cooldown("groq:qwen/qwen3.8-27b") > 7000.0
+
+    # Batch 2: i primi due Groq sono già in cooldown proattivo -> prova openai/gpt-oss-20b (RPD) -> fallback OpenRouter!
+    calls.clear()
+    offers2 = await extractor.extract_offers("batch 2")
+    assert len(offers2) == 1
+    assert offers2[0]["product_name"] == "Columbia OpenRouter Fallback"
+    assert calls == [
+        (GROQ_URL, "openai/gpt-oss-20b"),
+        (OPENROUTER_URL, "nvidia/nemotron-3.5-super-vl:free"),
+    ]
+    await extractor.close()

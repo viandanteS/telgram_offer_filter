@@ -120,6 +120,16 @@ class AdminCommandHandler:
             cd_str = "Nessuno"
 
         tag_label = "Configurato" if self._settings.amazon_affiliate_tag else "Non configurato (link puliti)"
+        has_groq = bool(self._settings.groq_api_key)
+        has_or = bool(self._settings.openrouter_api_key)
+        if has_groq and has_or:
+            providers_label = "Groq (primario) → OpenRouter (fallback)"
+        elif has_groq:
+            providers_label = "Groq"
+        elif has_or:
+            providers_label = "OpenRouter"
+        else:
+            providers_label = "Nessuno"
         snap = self._stats.snapshot()
 
         return (
@@ -128,6 +138,7 @@ class AdminCommandHandler:
             f"• <b>Worker:</b> {worker_label}\n"
             f"• <b>Coda messaggi:</b> {self._queue.qsize()} / {self._settings.max_queue_size}\n"
             f"• <b>Uptime:</b> {html.escape(snap['uptime'])}\n"
+            f"• <b>Provider LLM:</b> {html.escape(providers_label)}\n"
             f"• <b>Sconto minimo:</b> {self._state.min_discount_percent}%\n"
             f"• <b>Tag affiliato:</b> {tag_label}\n"
             f"• <b>Cooldown 429 attivi:</b> {cd_str}"

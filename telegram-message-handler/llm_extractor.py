@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import re
@@ -18,8 +19,23 @@ from stats import DailyStats
 
 logger = logging.getLogger(__name__)
 
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 COOLDOWN_STEPS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0)
+
+
+@dataclass(frozen=True)
+class ModelRoute:
+    """Rappresenta una rotta LLM (provider + modello + endpoint + API key)."""
+
+    provider: str
+    model: str
+    url: str
+    api_key: str
+
+    @property
+    def route_key(self) -> str:
+        return f"{self.provider}:{self.model}"
 
 
 class LLMExtractionFailedError(RuntimeError):
@@ -52,9 +68,86 @@ SYSTEM_PROMPT = (
 )
 
 
-def is_free_model(model: str) -> bool:
-    """Ritorna True se lo slug appartiene al pool gratuito di OpenRouter."""
-    return model.endswith(":free") or model == "openrouter/free"
+def is_free_model(model_or_key: str) -> bool:
+    """Ritorna True se lo slug/rotta appartiene al pool gratuito condiviso di OpenRouter."""
+    if model_or_key.startswith("groq:"):
+        return False
+    slug = (
+        model_or_key.split(":", 1)[1]
+        if model_or_key.startswith("openrouter:")
+        else model_or_key
+    )
+    return slug.endswith(":free") or slug == "openrouter/free"
+
+
+def parse_duration_seconds(raw: str | None) -> float | None:
+    """Converte durate testuali (es. `2m59.56s`, `1h5m`, `500ms`, `12`) in secondi."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+
+    matches = re.findall(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)?", cleaned)
+    total = 0.0
+    matched_any = False
+    for num_str, unit in matches:
+        if not num_str:
+            continue
+        matched_any = True
+        val = float(num_str)
+        if unit == "ms":
+            total += val / 1000.0
+        elif unit == "h":
+            total += val * 3600.0
+        elif unit == "m":
+            total += val * 60.0
+        else:
+            total += val
+    return total if (matched_any and total > 0.0) else None
+
+
+def classify_groq_429_response(response: httpx.Response) -> tuple[str, float | None, str]:
+    """
+    Classifica una risposta HTTP 429 di Groq in:
+    - `model_daily`: quota RPD/TPD esaurita per questo modello (es. 100 RPD)
+    - `model_short`: limite RPM/TPM temporaneo
+    Ritorna `(kind, reset_seconds, detail)`.
+    """
+    message = ""
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+
+    rem_reqs = response.headers.get("x-ratelimit-remaining-requests")
+    msg_lower = message.lower()
+    is_daily = (rem_reqs is not None and rem_reqs.strip() == "0") or any(
+        tok in msg_lower
+        for tok in ("per day", "rpd", "tpd", "requests per day", "tokens per day")
+    )
+
+    if is_daily:
+        kind = "model_daily"
+        reset_seconds = (
+            parse_duration_seconds(response.headers.get("x-ratelimit-reset-requests"))
+            or _parse_retry_after(response.headers.get("retry-after"))
+        )
+    else:
+        kind = "model_short"
+        reset_seconds = (
+            _parse_retry_after(response.headers.get("retry-after"))
+            or parse_duration_seconds(response.headers.get("x-ratelimit-reset-tokens"))
+            or parse_duration_seconds(response.headers.get("x-ratelimit-reset-requests"))
+        )
+
+    detail = message if message else (response.text or "groq rate limited").replace("\n", " ")
+    return kind, reset_seconds, detail[:200]
 
 
 def classify_429_response(
@@ -158,6 +251,19 @@ class ModelCooldownTracker:
         self._state[model] = (1, cooldown_until, "404")
         return duration
 
+    def record_model_cooldown(
+        self,
+        model: str,
+        duration: float,
+        *,
+        reason: str = "429",
+    ) -> float:
+        """Imposta un cooldown esplicito sul singolo modello/rotta (es. reset RPD Groq)."""
+        wait = max(1.0, duration)
+        cooldown_until = self._clock() + wait
+        self._state[model] = (1, cooldown_until, reason)
+        return wait
+
     def record_free_pool_limit(self, kind: str, wait_seconds: float) -> float:
         """Blocca temporaneamente tutti i modelli `:free` su limite RPM/RPD di OpenRouter."""
         wait = max(1.0, wait_seconds)
@@ -209,8 +315,12 @@ class ModelCooldownTracker:
 
             all_quarantined_404 = False
             model_wait = 0.0
-            if entry is not None and entry[2] == "429" and entry[1] > now:
-                model_wait = max(0.1, entry[1] - now)
+            if entry is not None and entry[1] > now:
+                _, until, reason = entry
+                if reason == "daily":
+                    model_wait = min(max(5.0, until - now), 300.0)
+                else:
+                    model_wait = max(0.1, until - now)
 
             if is_free_model(model) and pool_rem > 0.0:
                 if self._free_pool_reason == "daily_rpd":
@@ -386,9 +496,153 @@ class LLMExtractor:
     async def close(self) -> None:
         await self._http_manager.close()
 
-    def _models_list(self) -> list[str]:
-        raw = [self._settings.primary_model, *self._settings.fallback_models]
-        return list(dict.fromkeys(m for m in raw if m))
+    def _routes_list(self) -> list[ModelRoute]:
+        routes: list[ModelRoute] = []
+        if self._settings.groq_api_key:
+            groq_models = list(
+                dict.fromkeys(
+                    m
+                    for m in [
+                        self._settings.groq_primary_model,
+                        *self._settings.groq_fallback_models,
+                    ]
+                    if m
+                )
+            )
+            for model in groq_models:
+                routes.append(
+                    ModelRoute(
+                        provider="groq",
+                        model=model,
+                        url=GROQ_URL,
+                        api_key=self._settings.groq_api_key,
+                    )
+                )
+
+        if self._settings.openrouter_api_key:
+            or_models = list(
+                dict.fromkeys(
+                    m
+                    for m in [
+                        self._settings.primary_model,
+                        *self._settings.fallback_models,
+                    ]
+                    if m
+                )
+            )
+            for model in or_models:
+                routes.append(
+                    ModelRoute(
+                        provider="openrouter",
+                        model=model,
+                        url=OPENROUTER_URL,
+                        api_key=self._settings.openrouter_api_key,
+                    )
+                )
+
+        return routes
+
+    def configured_providers_summary(self) -> str:
+        has_groq = bool(self._settings.groq_api_key)
+        has_or = bool(self._settings.openrouter_api_key)
+        if has_groq and has_or:
+            return "Groq (primario) → OpenRouter (fallback)"
+        if has_groq:
+            return "Groq"
+        if has_or:
+            return "OpenRouter"
+        return "Nessuno"
+
+    def _build_headers(self, route: ModelRoute) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {route.api_key}",
+            "Content-Type": "application/json",
+        }
+        if route.provider == "openrouter":
+            headers["X-Title"] = "AMAZON/ZALANDO RETRIEVER"
+        return headers
+
+    def _handle_429(self, route: ModelRoute, response: httpx.Response) -> None:
+        self._stats.record_llm_429()
+        if route.provider == "groq":
+            kind, reset_secs, detail = classify_groq_429_response(response)
+            if kind == "model_daily":
+                wait = (
+                    min(max(60.0, reset_secs), 86400.0)
+                    if reset_secs is not None
+                    else 3600.0
+                )
+                self._cooldown.record_model_cooldown(route.route_key, wait, reason="daily")
+                logger.warning(
+                    "Groq %s ha esaurito la quota giornaliera (%s). Ruoto al prossimo modello per %.0fs.",
+                    route.model,
+                    detail,
+                    wait,
+                )
+            elif reset_secs is not None:
+                wait = min(max(1.0, reset_secs), 65.0)
+                self._cooldown.record_model_cooldown(route.route_key, wait, reason="429")
+                logger.warning(
+                    "Groq %s limitato (%s). Cooldown %.1fs, passo al fallback...",
+                    route.model,
+                    detail,
+                    wait,
+                )
+            else:
+                delay = self._cooldown.record_429(route.route_key)
+                logger.warning(
+                    "Groq %s limitato (%s). Cooldown %.1fs, passo al fallback...",
+                    route.model,
+                    detail,
+                    delay,
+                )
+            return
+
+        kind, reset_secs, detail = classify_429_response(response)
+        if kind == "daily_rpd":
+            wait = min(max(60.0, reset_secs), 86400.0) if reset_secs is not None else 3600.0
+            self._cooldown.record_free_pool_limit("daily_rpd", wait)
+            logger.error(
+                "Quota giornaliera free OpenRouter esaurita su %s (%s). Blocco modelli :free per %.0fs.",
+                route.model,
+                detail,
+                wait,
+            )
+        elif kind == "global_rpm":
+            wait = (
+                min(max(2.0, reset_secs), 65.0)
+                if reset_secs is not None
+                else self._cooldown.next_transient_wait()
+            )
+            self._cooldown.record_free_pool_limit("global_rpm", wait)
+            logger.warning(
+                "Limite RPM globale free OpenRouter su %s (%s). Pausa modelli :free per %.1fs.",
+                route.model,
+                detail,
+                wait,
+            )
+        else:
+            delay = self._cooldown.record_429(route.route_key)
+            logger.warning(
+                "Modello %s limitato upstream (HTTP 429: %s). Cooldown %.1fs, passo al fallback...",
+                route.route_key,
+                detail,
+                delay,
+            )
+
+    def _check_proactive_groq_quota(self, route: ModelRoute, response: httpx.Response) -> None:
+        if route.provider != "groq":
+            return
+        rem_reqs = response.headers.get("x-ratelimit-remaining-requests")
+        if rem_reqs is not None and rem_reqs.strip() == "0":
+            reset_secs = parse_duration_seconds(response.headers.get("x-ratelimit-reset-requests"))
+            wait = min(max(60.0, reset_secs), 86400.0) if reset_secs is not None else 3600.0
+            self._cooldown.record_model_cooldown(route.route_key, wait, reason="daily")
+            logger.info(
+                "Groq %s ha esaurito le richieste giornaliere (RPD=0): ruoto al prossimo modello per %.0fs.",
+                route.model,
+                wait,
+            )
 
     async def _normalize_and_validate(self, raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         validated: list[dict[str, Any]] = []
@@ -470,31 +724,23 @@ class LLMExtractor:
 
     async def extract_offers(self, text: str) -> list[dict[str, Any]]:
         """
-        Invia il batch ad OpenRouter scorrendo subito i modelli disponibili.
+        Invia il batch ai provider configurati (Groq primario → OpenRouter fallback).
         Solleva `LLMExtractionFailedError` se nessun modello riesce a elaborare il batch.
         """
-        if not self._settings.openrouter_api_key:
-            logger.error("OPENROUTER_API_KEY non configurata.")
-            raise LLMExtractionFailedError("OPENROUTER_API_KEY non configurata.", retry_after=32.0)
+        routes = self._routes_list()
+        if not routes:
+            logger.error("Nessun provider/modello LLM configurato (GROQ_API_KEY o OPENROUTER_API_KEY).")
+            raise LLMExtractionFailedError("Nessun provider LLM configurato.", retry_after=32.0)
 
-        models = self._models_list()
-        if not models:
-            logger.error("Nessun modello LLM configurato.")
-            raise LLMExtractionFailedError("Nessun modello LLM configurato.", retry_after=32.0)
-
-        ready_models = [m for m in models if self._cooldown.remaining_cooldown(m) <= 0.0]
-        if not ready_models:
-            wait = self._cooldown.min_retry_wait(models)
+        route_keys = [r.route_key for r in routes]
+        ready_routes = [r for r in routes if self._cooldown.remaining_cooldown(r.route_key) <= 0.0]
+        if not ready_routes:
+            wait = self._cooldown.min_retry_wait(route_keys)
             raise LLMExtractionFailedError(
                 "Tutti i modelli sono attualmente in cooldown.",
                 retry_after=wait,
             )
 
-        headers = {
-            "Authorization": f"Bearer {self._settings.openrouter_api_key}",
-            "Content-Type": "application/json",
-            "X-Title": "AMAZON/ZALANDO RETRIEVER",
-        }
         base_payload: dict[str, Any] = {
             "temperature": self._settings.llm_temperature,
             "messages": [
@@ -503,31 +749,31 @@ class LLMExtractor:
             ],
         }
 
-        for current_model in ready_models:
-            if self._cooldown.remaining_cooldown(current_model) > 0.0:
+        for route in ready_routes:
+            if self._cooldown.remaining_cooldown(route.route_key) > 0.0:
                 continue
 
             payload = dict(base_payload)
-            payload["model"] = current_model
-            if _supports_json_object_format(current_model):
+            payload["model"] = route.model
+            if route.provider == "groq" or _supports_json_object_format(route.model):
                 payload["response_format"] = {"type": "json_object"}
 
             try:
                 response = await self._http_manager.request(
                     "POST",
-                    OPENROUTER_URL,
-                    headers=headers,
+                    route.url,
+                    headers=self._build_headers(route),
                     json=payload,
                 )
                 response.raise_for_status()
                 res_json = response.json()
 
                 if isinstance(res_json, dict) and "error" in res_json:
-                    raise ValueError(f"OpenRouter error payload: {res_json['error']}")
+                    raise ValueError(f"{route.provider} error payload: {res_json['error']}")
 
                 choices = res_json.get("choices")
                 if not choices or not isinstance(choices, list):
-                    raise ValueError("Risposta OpenRouter priva di 'choices'.")
+                    raise ValueError(f"Risposta {route.provider} priva di 'choices'.")
 
                 message = choices[0].get("message") or {}
                 content = message.get("content")
@@ -535,73 +781,37 @@ class LLMExtractor:
                     raise ValueError("Contenuto risposta LLM non testuale.")
 
                 parsed_items = parse_llm_json(content)
-                self._cooldown.record_success(current_model)
+                self._cooldown.record_success(route.route_key)
+                self._check_proactive_groq_quota(route, response)
+                logger.info("✅ Batch elaborato tramite %s.", route.route_key)
                 return await self._normalize_and_validate(parsed_items)
 
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if status == 429:
-                    self._stats.record_llm_429()
-                    kind, reset_secs, detail = classify_429_response(exc.response)
-                    if kind == "daily_rpd":
-                        wait = (
-                            min(max(60.0, reset_secs), 86400.0)
-                            if reset_secs is not None
-                            else 3600.0
-                        )
-                        self._cooldown.record_free_pool_limit("daily_rpd", wait)
-                        logger.error(
-                            "Quota giornaliera free OpenRouter esaurita su %s (%s). "
-                            "Blocco modelli :free per %.0fs.",
-                            current_model,
-                            detail,
-                            wait,
-                        )
-                    elif kind == "global_rpm":
-                        wait = (
-                            min(max(2.0, reset_secs), 65.0)
-                            if reset_secs is not None
-                            else self._cooldown.next_transient_wait()
-                        )
-                        self._cooldown.record_free_pool_limit("global_rpm", wait)
-                        logger.warning(
-                            "Limite RPM globale free OpenRouter su %s (%s). "
-                            "Pausa modelli :free per %.1fs.",
-                            current_model,
-                            detail,
-                            wait,
-                        )
-                    else:
-                        delay = self._cooldown.record_429(current_model)
-                        logger.warning(
-                            "Modello %s limitato upstream (HTTP 429: %s). "
-                            "Cooldown %.1fs, passo al fallback...",
-                            current_model,
-                            detail,
-                            delay,
-                        )
+                    self._handle_429(route, exc.response)
                     continue
 
                 self._stats.record_llm_error()
                 body_snippet = (exc.response.text or "")[:300].replace("\n", " ")
                 logger.error(
                     "Modello %s fallito con HTTP %d: %s",
-                    current_model,
+                    route.route_key,
                     status,
                     body_snippet,
                 )
                 if status == 404:
-                    self._cooldown.record_404(current_model)
-                    logger.warning("Modello %s messo in quarantena per 6h (HTTP 404).", current_model)
+                    self._cooldown.record_404(route.route_key)
+                    logger.warning("Modello %s messo in quarantena per 6h (HTTP 404).", route.route_key)
             except Exception as exc:
                 self._stats.record_llm_error()
                 logger.warning(
                     "Modello %s fallito (%s). Passo al fallback se disponibile.",
-                    current_model,
+                    route.route_key,
                     exc,
                 )
 
-        retry_wait = self._cooldown.min_retry_wait(models)
+        retry_wait = self._cooldown.min_retry_wait(route_keys)
         logger.error("Tutti i modelli in cascata hanno fallito l'estrazione (ritento tra %.1fs).", retry_wait)
         raise LLMExtractionFailedError(
             "Tutti i modelli in cascata hanno fallito l'estrazione.",
