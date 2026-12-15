@@ -220,3 +220,71 @@ async def test_end_to_end_pipeline_ignores_destination_handles_admin_and_dedups_
         await worker
     await app.link_resolver.close()
     await app.llm_extractor.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_retains_batch_until_llm_succeeds_and_merges_queued_messages():
+    from llm_extractor import LLMExtractionFailedError
+
+    settings = make_test_settings(
+        batch_window_seconds=0.05,
+        max_batch_messages=8,
+        max_batch_chars=8000,
+    )
+    fake_client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_message=AsyncMock(),
+    )
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) == 1:
+            await app.message_queue.put("Messaggio 2 arrivato durante retry")
+
+    app = OfferBotApp(settings, client=fake_client, sleep_fn=fake_sleep)
+
+    attempts: list[str] = []
+
+    async def flaky_extract(text: str):
+        attempts.append(text)
+        if len(attempts) == 1:
+            raise LLMExtractionFailedError("429 round 1", retry_after=2.0)
+        if len(attempts) == 2:
+            raise LLMExtractionFailedError("429 round 2", retry_after=4.0)
+        return [
+            {
+                "product_name": "Nike Giacca Test",
+                "full_price": 100.0,
+                "discounted_price": 40.0,
+                "discount_percentage": 60,
+                "brand": "Nike",
+                "link": "https://www.amazon.it/dp/B09V3KXJPB",
+                "product_key": "amazon:B09V3KXJPB",
+                "asin": "B09V3KXJPB",
+                "camel_url": "https://it.camelcamelcamel.com/product/B09V3KXJPB",
+            }
+        ]
+
+    app.llm_extractor.extract_offers = flaky_extract  # type: ignore[method-assign]
+
+    worker = asyncio.create_task(app.message_worker())
+    await app.message_queue.put("Messaggio 1 importante")
+
+    await asyncio.wait_for(app.message_queue.join(), timeout=2.0)
+
+    assert sleeps == [2.0, 4.0]
+    assert len(attempts) == 3
+    # Messaggio 1 non è mai stato perso e Messaggio 2 è stato accodato nel batch al retry
+    assert "Messaggio 1 importante" in attempts[0]
+    assert "Messaggio 1 importante" in attempts[1]
+    assert "Messaggio 2 arrivato durante retry" in attempts[1]
+    assert "Messaggio 1 importante" in attempts[2]
+    assert fake_client.send_message.await_count == 1
+    assert app.in_flight_batch_size == 0
+
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    await app.link_resolver.close()
+    await app.llm_extractor.close()

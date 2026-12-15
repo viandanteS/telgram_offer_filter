@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import sys
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
@@ -17,7 +17,7 @@ from deduplicator import Deduplicator
 from filters import OfferFilter
 from keep_alive_server import ReusableThreadingHTTPServer, start_web_server
 from link_resolver import LinkResolver
-from llm_extractor import LLMExtractor
+from llm_extractor import LLMExtractionFailedError, LLMExtractor
 from sanitizer import ALLOWED_DOMAINS, prepare_message_text
 from stats import DailyStats
 
@@ -80,6 +80,7 @@ class OfferBotApp:
         deduplicator: Deduplicator | None = None,
         stats: DailyStats | None = None,
         watchdog_interval_seconds: float = 30.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
         self.runtime_state = RuntimeState.from_settings(settings)
@@ -106,7 +107,9 @@ class OfferBotApp:
         self.watchdog_task: asyncio.Task[None] | None = None
         self.http_server: ReusableThreadingHTTPServer | None = None
         self.unhealthy_fatal: bool = False
+        self.in_flight_batch_size: int = 0
         self._watchdog_interval = watchdog_interval_seconds
+        self._sleep = sleep_fn
 
         self.admin_handler = AdminCommandHandler(
             settings=settings,
@@ -262,29 +265,69 @@ class OfferBotApp:
                 logger.error("Errore durante l'invio alert per '%s': %s", product_name, exc)
 
     async def message_worker(self) -> None:
-        """Consumer asincrono con batching per finestra temporale, numero messaggi e caratteri."""
+        """
+        Consumer asincrono con batching per finestra temporale, numero messaggi e caratteri.
+        Mantiene il batch in memoria finché l'LLM non risponde con successo.
+        """
         loop = asyncio.get_running_loop()
         pending_text: str | None = None
+        retry_batch: list[str] = []
+        retry_dequeued = 0
+        dequeued_in_batch = 0
 
         try:
             while True:
                 await self.runtime_state.resume_event.wait()
 
-                if pending_text is not None:
-                    first_msg = pending_text
-                    pending_text = None
+                if retry_batch:
+                    batch = retry_batch
+                    dequeued_in_batch = retry_dequeued
+                    retry_batch = []
+                    retry_dequeued = 0
+                    batch_chars = sum(len(msg) + 32 for msg in batch)
+
+                    while (
+                        len(batch) < self.settings.max_batch_messages
+                        and not self.runtime_state.is_paused
+                    ):
+                        if pending_text is not None:
+                            msg_cost = len(pending_text) + 32
+                            if batch_chars + msg_cost > self.settings.max_batch_chars:
+                                break
+                            batch.append(pending_text)
+                            batch_chars += msg_cost
+                            dequeued_in_batch += 1
+                            pending_text = None
+                            continue
+
+                        try:
+                            next_msg = self.message_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+
+                        msg_cost = len(next_msg) + 32
+                        if batch_chars + msg_cost > self.settings.max_batch_chars:
+                            pending_text = next_msg
+                            break
+
+                        batch.append(next_msg)
+                        batch_chars += msg_cost
+                        dequeued_in_batch += 1
                 else:
-                    first_msg = await self.message_queue.get()
+                    if pending_text is not None:
+                        first_msg = pending_text
+                        pending_text = None
+                    else:
+                        first_msg = await self.message_queue.get()
 
-                if self.runtime_state.is_paused:
-                    pending_text = first_msg
-                    continue
+                    if self.runtime_state.is_paused:
+                        pending_text = first_msg
+                        continue
 
-                batch = [first_msg]
-                batch_chars = len(first_msg) + 32
-                dequeued_in_batch = 1
+                    batch = [first_msg]
+                    batch_chars = len(first_msg) + 32
+                    dequeued_in_batch = 1
 
-                try:
                     end_time = loop.time() + self.settings.batch_window_seconds
                     while (
                         len(batch) < self.settings.max_batch_messages
@@ -310,18 +353,43 @@ class OfferBotApp:
                         batch_chars += msg_cost
                         dequeued_in_batch += 1
 
+                self.in_flight_batch_size = len(batch)
+                try:
                     await self._process_batch(batch)
+                except LLMExtractionFailedError as exc:
+                    retry_batch = batch
+                    retry_dequeued = dequeued_in_batch
+                    dequeued_in_batch = 0
+                    self.in_flight_batch_size = len(retry_batch)
+                    logger.warning(
+                        "⏳ Batch di %d messaggi mantenuto: ritento tra %.1fs (%s).",
+                        len(retry_batch),
+                        exc.retry_after,
+                        exc,
+                    )
+                    await self._sleep(exc.retry_after)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.exception("Errore inatteso nel worker di elaborazione batch: %s", exc)
-                finally:
                     for _ in range(dequeued_in_batch):
                         self.message_queue.task_done()
+                    dequeued_in_batch = 0
+                    self.in_flight_batch_size = 0
+                else:
+                    for _ in range(dequeued_in_batch):
+                        self.message_queue.task_done()
+                    dequeued_in_batch = 0
+                    self.in_flight_batch_size = 0
         except asyncio.CancelledError:
-            if pending_text is not None:
+            unacked = dequeued_in_batch + retry_dequeued + (1 if pending_text is not None else 0)
+            for _ in range(unacked):
                 self.message_queue.task_done()
-                pending_text = None
+            pending_text = None
+            retry_batch = []
+            retry_dequeued = 0
+            dequeued_in_batch = 0
+            self.in_flight_batch_size = 0
             raise
 
     async def _resolve_destination_entity(self) -> None:

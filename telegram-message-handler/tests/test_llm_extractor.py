@@ -9,6 +9,7 @@ from filters import OfferFilter
 from http_client import HttpClientManager
 from link_resolver import LinkResolver
 from llm_extractor import (
+    LLMExtractionFailedError,
     LLMExtractor,
     ModelCooldownTracker,
     parse_discount,
@@ -37,21 +38,21 @@ def test_parse_llm_json_handles_empty_markdown_and_objects():
     assert res[0]["product_name"] == "Nike Tee"
 
 
-def test_cooldown_tracker_exponential_5_to_50():
+def test_cooldown_tracker_cyclic_2_to_32_and_reset():
     now = 10.0
     tracker = ModelCooldownTracker(clock=lambda: now)
 
-    d1 = tracker.record_429("model-a")
-    assert d1 == 5.0
-    assert tracker.remaining_cooldown("model-a") == 5.0
+    delays = []
+    for _ in range(7):
+        d = tracker.record_429("model-a")
+        delays.append(d)
+        now += d + 0.1
 
-    now += 6.0
-    d2 = tracker.record_429("model-a")
-    assert d2 == 50.0
-    assert tracker.remaining_cooldown("model-a") == 50.0
+    assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 2.0, 4.0]
 
     tracker.record_success("model-a")
     assert tracker.remaining_cooldown("model-a") == 0.0
+    assert tracker.record_429("model-a") == 2.0
 
 
 @pytest.mark.asyncio
@@ -131,12 +132,8 @@ async def test_llm_extractor_recalculates_clickbait_discount_and_sets_temperatur
 
 
 @pytest.mark.asyncio
-async def test_llm_extractor_429_triggers_cooldown_and_fallback():
+async def test_llm_extractor_429_triggers_immediate_fallback_and_2s_cooldown():
     called_models: list[str] = []
-    sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -167,7 +164,8 @@ async def test_llm_extractor_429_triggers_cooldown_and_fallback():
     )
     state = RuntimeState.from_settings(settings)
     stats = DailyStats()
-    cooldown = ModelCooldownTracker()
+    now = 100.0
+    cooldown = ModelCooldownTracker(clock=lambda: now)
     extractor = LLMExtractor(
         settings=settings,
         offer_filter=OfferFilter(state),
@@ -175,34 +173,27 @@ async def test_llm_extractor_429_triggers_cooldown_and_fallback():
         stats=stats,
         http_manager=http_mgr,
         cooldown_tracker=cooldown,
-        sleep_fn=fake_sleep,
     )
 
     offers = await extractor.extract_offers("batch 1")
     assert len(offers) == 1
     assert called_models == ["primary/free", "fallback/model-b"]
-    assert sleeps == [5.0]
     assert stats.llm_rate_limits_429 == 1
-    assert cooldown.remaining_cooldown("primary/free") > 0.0
+    assert cooldown.remaining_cooldown("primary/free") == 2.0
 
-    # Seconda chiamata: primary/free è in cooldown -> salta direttamente al fallback!
+    # Seconda chiamata entro 2s: primary/free è in cooldown -> salta direttamente al fallback!
     called_models.clear()
-    sleeps.clear()
     offers2 = await extractor.extract_offers("batch 2")
     assert len(offers2) == 1
     assert called_models == ["fallback/model-b"]
-    assert sleeps == []
 
     await extractor.close()
 
 
 @pytest.mark.asyncio
-async def test_llm_extractor_consecutive_429_backoff_5s_then_50s_and_404_quarantine():
+async def test_llm_extractor_all_429_cycles_2_4_8_16_32_2_and_quarantines_404():
     called_models: list[str] = []
-    sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
+    now = 1000.0
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -218,11 +209,11 @@ async def test_llm_extractor_consecutive_429_backoff_5s_then_50s_and_404_quarant
 
     settings = make_test_settings(
         primary_model="dead/model:free",
-        fallback_models=["m1:free", "m2:free", "m3:free"],
+        fallback_models=["m1:free", "m2:free"],
     )
     state = RuntimeState.from_settings(settings)
     stats = DailyStats()
-    cooldown = ModelCooldownTracker()
+    cooldown = ModelCooldownTracker(clock=lambda: now)
     extractor = LLMExtractor(
         settings=settings,
         offer_filter=OfferFilter(state),
@@ -230,21 +221,19 @@ async def test_llm_extractor_consecutive_429_backoff_5s_then_50s_and_404_quarant
         stats=stats,
         http_manager=http_mgr,
         cooldown_tracker=cooldown,
-        sleep_fn=fake_sleep,
     )
 
-    offers = await extractor.extract_offers("batch 1")
-    assert offers == []
-    # dead/model:free -> 404 (0s sleep, quarantena 6h), m1 -> 429 (attende 5s), m2 -> 429 (attende 50s), m3 -> 429 (stop)
-    assert called_models == ["dead/model:free", "m1:free", "m2:free", "m3:free"]
-    assert sleeps == [5.0, 50.0]
-    assert cooldown.remaining_cooldown("dead/model:free") > 20000.0
+    observed_waits: list[float] = []
+    for _ in range(6):
+        with pytest.raises(LLMExtractionFailedError) as exc_info:
+            await extractor.extract_offers("batch")
+        observed_waits.append(exc_info.value.retry_after)
+        now += exc_info.value.retry_after
 
-    # Batch successivo: dead/model:free è in quarantena -> non viene più chiamato
-    called_models.clear()
-    sleeps.clear()
-    await extractor.extract_offers("batch 2")
-    assert "dead/model:free" not in called_models
+    assert observed_waits == [2.0, 4.0, 8.0, 16.0, 32.0, 2.0]
+    assert cooldown.remaining_cooldown("dead/model:free") > 20000.0
+    # dead/model:free chiamato solo al primo giro poi quarantena 6h
+    assert called_models.count("dead/model:free") == 1
 
     await extractor.close()
 

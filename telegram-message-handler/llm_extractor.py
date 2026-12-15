@@ -19,6 +19,15 @@ from stats import DailyStats
 logger = logging.getLogger(__name__)
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+COOLDOWN_STEPS: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0)
+
+
+class LLMExtractionFailedError(RuntimeError):
+    """Sollevata quando nessun modello LLM riesce a elaborare il batch (es. 429/errori rete)."""
+
+    def __init__(self, message: str, *, retry_after: float = 2.0) -> None:
+        super().__init__(message)
+        self.retry_after = max(0.1, retry_after)
 
 SYSTEM_PROMPT = (
     "Sei un estrattore di dati preciso. Il tuo compito è estrarre TUTTE le offerte di prodotti "
@@ -44,69 +53,79 @@ SYSTEM_PROMPT = (
 
 
 class ModelCooldownTracker:
-    """Gestisce il cooldown esponenziale sui 429 (5s -> 50s -> 300s) e la quarantena sui 404."""
+    """Gestisce il cooldown ciclico sui 429 (2s -> 4s -> 8s -> 16s -> 32s -> 2s) e quarantena 404."""
 
     def __init__(
         self,
         *,
-        base_delay: float = 5.0,
-        factor: float = 10.0,
-        max_delay: float = 300.0,
+        steps: tuple[float, ...] = COOLDOWN_STEPS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._base_delay = base_delay
-        self._factor = factor
-        self._max_delay = max_delay
+        self._steps = steps if steps else COOLDOWN_STEPS
         self._clock = clock
-        self._state: dict[str, tuple[int, float]] = {}
-        self._global_consecutive_429: int = 0
+        self._state: dict[str, tuple[int, float, str]] = {}
+        self._transient_fail_count: int = 0
 
-    def record_429(self, model: str, retry_after: float | None = None) -> float:
-        consecutive, _ = self._state.get(model, (0, 0.0))
-        consecutive += 1
-        delay = min(self._max_delay, self._base_delay * (self._factor ** (consecutive - 1)))
-        if retry_after is not None and retry_after > delay:
-            delay = min(retry_after, 600.0)
+    def record_429(self, model: str) -> float:
+        entry = self._state.get(model)
+        count = entry[0] if (entry is not None and entry[2] == "429") else 0
+        delay = self._steps[count % len(self._steps)]
         cooldown_until = self._clock() + delay
-        self._state[model] = (consecutive, cooldown_until)
+        self._state[model] = (count + 1, cooldown_until, "429")
         return delay
 
     def record_404(self, model: str, duration: float = 21600.0) -> float:
         """Mette in quarantena prolungata (default 6h) i modelli dismessi (HTTP 404)."""
         cooldown_until = self._clock() + max(60.0, duration)
-        self._state[model] = (1, cooldown_until)
+        self._state[model] = (1, cooldown_until, "404")
         return duration
 
-    def next_global_429_wait(self, retry_after: float | None = None) -> float:
-        """Calcola il backoff globale sui 429 consecutivi tra modelli/tentativi (5s -> 50s -> 300s)."""
-        self._global_consecutive_429 += 1
-        delay = min(
-            self._max_delay,
-            self._base_delay * (self._factor ** (self._global_consecutive_429 - 1)),
-        )
-        if retry_after is not None and retry_after > delay:
-            delay = min(retry_after, 600.0)
+    def next_transient_wait(self) -> float:
+        """Backoff ciclico (2-4-8-16-32 -> 2) per fallimenti transitori non-429."""
+        delay = self._steps[self._transient_fail_count % len(self._steps)]
+        self._transient_fail_count += 1
         return delay
-
-    def record_global_success(self) -> None:
-        self._global_consecutive_429 = 0
 
     def record_success(self, model: str) -> None:
         self._state.pop(model, None)
-        self._global_consecutive_429 = 0
+        self._transient_fail_count = 0
 
     def remaining_cooldown(self, model: str) -> float:
         entry = self._state.get(model)
         if entry is None:
             return 0.0
-        _, cooldown_until = entry
+        _, cooldown_until, _ = entry
         return max(0.0, cooldown_until - self._clock())
+
+    def min_retry_wait(self, models: list[str]) -> float:
+        """Tempo minimo di attesa prima di poter ritentare almeno un modello non-404."""
+        now = self._clock()
+        waits_429: list[float] = []
+        all_quarantined_404 = bool(models)
+
+        for model in models:
+            entry = self._state.get(model)
+            if entry is None or entry[1] <= now:
+                all_quarantined_404 = False
+                continue
+            _, until, reason = entry
+            if reason == "429":
+                all_quarantined_404 = False
+                waits_429.append(max(0.1, until - now))
+            elif reason != "404":
+                all_quarantined_404 = False
+
+        if waits_429:
+            return min(waits_429)
+        if all_quarantined_404:
+            return self._steps[-1]
+        return self.next_transient_wait()
 
     def active_cooldowns(self) -> dict[str, float]:
         now = self._clock()
         return {
             model: round(until - now, 1)
-            for model, (_, until) in self._state.items()
+            for model, (_, until, _) in self._state.items()
             if until > now
         }
 
@@ -334,34 +353,26 @@ class LLMExtractor:
         return validated
 
     async def extract_offers(self, text: str) -> list[dict[str, Any]]:
-        """Invia il batch ad OpenRouter gestendo fallback modelli e cooldown esponenziale 429."""
+        """
+        Invia il batch ad OpenRouter scorrendo subito i modelli disponibili.
+        Solleva `LLMExtractionFailedError` se nessun modello riesce a elaborare il batch.
+        """
         if not self._settings.openrouter_api_key:
             logger.error("OPENROUTER_API_KEY non configurata.")
-            return []
+            raise LLMExtractionFailedError("OPENROUTER_API_KEY non configurata.", retry_after=32.0)
 
         models = self._models_list()
         if not models:
             logger.error("Nessun modello LLM configurato.")
-            return []
+            raise LLMExtractionFailedError("Nessun modello LLM configurato.", retry_after=32.0)
 
         ready_models = [m for m in models if self._cooldown.remaining_cooldown(m) <= 0.0]
         if not ready_models:
-            waits = [(self._cooldown.remaining_cooldown(m), m) for m in models]
-            min_wait, earliest_model = min(waits, key=lambda pair: pair[0])
-            if min_wait <= 55.0:
-                logger.warning(
-                    "Tutti i modelli in cooldown; attendo %.1fs per riprovare %s.",
-                    min_wait,
-                    earliest_model,
-                )
-                await self._sleep(min_wait)
-                ready_models = [earliest_model]
-            else:
-                logger.warning(
-                    "Tutti i modelli in cooldown prolungato (min %.1fs). Salto il batch.",
-                    min_wait,
-                )
-                return []
+            wait = self._cooldown.min_retry_wait(models)
+            raise LLMExtractionFailedError(
+                "Tutti i modelli sono attualmente in cooldown.",
+                retry_after=wait,
+            )
 
         headers = {
             "Authorization": f"Bearer {self._settings.openrouter_api_key}",
@@ -376,10 +387,7 @@ class LLMExtractor:
             ],
         }
 
-        idx = 0
-        waited_429_retries = 0
-        while idx < len(ready_models):
-            current_model = ready_models[idx]
+        for current_model in ready_models:
             payload = dict(base_payload)
             payload["model"] = current_model
             if _supports_json_object_format(current_model):
@@ -409,35 +417,19 @@ class LLMExtractor:
 
                 parsed_items = parse_llm_json(content)
                 self._cooldown.record_success(current_model)
-                self._cooldown.record_global_success()
                 return await self._normalize_and_validate(parsed_items)
 
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if status == 429:
                     self._stats.record_llm_429()
-                    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
-                    self._cooldown.record_429(current_model, retry_after=retry_after)
-                    wait_delay = self._cooldown.next_global_429_wait(retry_after=retry_after)
-
-                    if waited_429_retries < 2 and wait_delay <= 55.0:
-                        waited_429_retries += 1
-                        logger.warning(
-                            "Modello %s limitato (HTTP 429). Attendo %.1fs prima del prossimo tentativo...",
-                            current_model,
-                            wait_delay,
-                        )
-                        await self._sleep(wait_delay)
-                        if idx + 1 < len(ready_models):
-                            idx += 1
-                        continue
-
+                    delay = self._cooldown.record_429(current_model)
                     logger.warning(
-                        "Modello %s limitato (HTTP 429, backoff %.1fs). Limite attese nel batch raggiunto, interrompo.",
+                        "Modello %s limitato (HTTP 429). Cooldown %.1fs, passo al fallback...",
                         current_model,
-                        wait_delay,
+                        delay,
                     )
-                    break
+                    continue
 
                 self._stats.record_llm_error()
                 body_snippet = (exc.response.text or "")[:300].replace("\n", " ")
@@ -458,7 +450,9 @@ class LLMExtractor:
                     exc,
                 )
 
-            idx += 1
-
-        logger.error("Tutti i modelli in cascata hanno fallito l'estrazione.")
-        return []
+        retry_wait = self._cooldown.min_retry_wait(models)
+        logger.error("Tutti i modelli in cascata hanno fallito l'estrazione (ritento tra %.1fs).", retry_wait)
+        raise LLMExtractionFailedError(
+            "Tutti i modelli in cascata hanno fallito l'estrazione.",
+            retry_after=retry_wait,
+        )
