@@ -83,6 +83,7 @@ class OfferBotApp:
         stats: DailyStats | None = None,
         watchdog_interval_seconds: float = 30.0,
         watchdog_ping_interval_seconds: float = 300.0,
+        link_resolve_timeout_seconds: float = 12.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
@@ -114,6 +115,7 @@ class OfferBotApp:
         self.in_flight_batch_size: int = 0
         self._watchdog_interval = watchdog_interval_seconds
         self._watchdog_ping_interval = watchdog_ping_interval_seconds
+        self._link_resolve_timeout = link_resolve_timeout_seconds
         self._sleep = sleep_fn
         self._stop_event = asyncio.Event()
 
@@ -203,7 +205,17 @@ class OfferBotApp:
         snippet = sanitized.replace("\n", " ")[:80]
         logger.info("✅ Messaggio approvato dal pre_filter: '%s...'", snippet)
 
-        cleaned_text, resolved_links = await self.link_resolver.resolve_message_links(sanitized)
+        try:
+            cleaned_text, resolved_links = await asyncio.wait_for(
+                self.link_resolver.resolve_message_links(sanitized),
+                timeout=self._link_resolve_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "⏱️ Timeout risoluzione link (>%.1fs): procedo con URL originali.",
+                self._link_resolve_timeout,
+            )
+            cleaned_text, resolved_links = sanitized, []
         product_keys = [link.product_key for link in resolved_links if link.product_key]
 
         is_dup, dup_reason = self.deduplicator.is_pre_llm_duplicate(cleaned_text, product_keys)

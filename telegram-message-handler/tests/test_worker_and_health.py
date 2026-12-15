@@ -383,3 +383,38 @@ async def test_public_info_excludes_secrets_and_watchdog_restarts_worker_and_det
         await app.worker_task
     await app.link_resolver.close()
     await app.llm_extractor.close()
+
+
+@pytest.mark.asyncio
+async def test_handle_incoming_message_falls_back_on_link_resolve_timeout():
+    settings = make_test_settings()
+    fake_client = SimpleNamespace(is_connected=lambda: True, send_message=AsyncMock())
+    app = OfferBotApp(
+        settings,
+        client=fake_client,
+        link_resolve_timeout_seconds=0.05,
+    )
+
+    async def slow_resolve(text: str):
+        await asyncio.sleep(0.5)
+        return text, []
+
+    app.link_resolver.resolve_message_links = slow_resolve  # type: ignore[method-assign]
+
+    deal_ev = SimpleNamespace(
+        is_private=False,
+        chat_id=-10099999,
+        message=SimpleNamespace(
+            message="Offerta Columbia https://amzn.to/lento123 60%",
+            entities=None,
+            reply_markup=None,
+        ),
+    )
+    await asyncio.wait_for(app.handle_incoming_message(deal_ev), timeout=0.5)
+
+    assert app.message_queue.qsize() == 1
+    queued = await app.message_queue.get()
+    assert "https://amzn.to/lento123" in queued
+    app.message_queue.task_done()
+    await app.link_resolver.close()
+    await app.llm_extractor.close()
