@@ -172,6 +172,8 @@ class OfferBotApp:
             return
 
         self.stats.record_prefilter_passed()
+        snippet = sanitized.replace("\n", " ")[:80]
+        logger.info("✅ Messaggio approvato dal pre_filter: '%s...'", snippet)
 
         cleaned_text, resolved_links = await self.link_resolver.resolve_message_links(sanitized)
         product_keys = [link.product_key for link in resolved_links if link.product_key]
