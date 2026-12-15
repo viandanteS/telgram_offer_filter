@@ -11,10 +11,6 @@ This bot is engineered to automatically monitor real-time deal streams from thir
 - [🔍 What it is?](#-what-it-is)
 - [🎯 What's the purpose?](#-whats-the-purpose)
 - [⚙️ How do I install it?](#️-how-do-i-install-it)
-- [🔧 How do I set it up?](#-how-do-i-set-it-up)
-- [☁️ Where do I run it 24/7?](#️-where-do-i-run-it-247)
-- [🏃 How do I run it?](#-how-do-i-run-it)
-- [🏗️ How does it do it? (Architecture & Patterns)](#️-how-does-it-do-it-architecture--patterns)
 
 ---
 
@@ -156,182 +152,64 @@ python main.py
 ```
 
 ---
+# Telegram Message Handler Service
 
-# 🎮 Commands
+Microservizio asincrono per il monitoraggio in tempo reale di canali Telegram di offerte, sanitizzazione dei messaggi, estrazione strutturata tramite LLM (OpenRouter) e inoltro verso un gruppo di destinazione.
 
-While running, you can interact with your userbot live from Telegram.
+## Funzionalità principali
+1. **Sanitizzazione avanzata (`sanitizer.py`)**:
+   - Espansione sicura dei link nascosti (`MessageEntityTextUrl`) con offset UTF-16 corretti (`add_surrogate` / `del_surrogate`, immuni alle emoji).
+   - Estrazione di URL validi dai bottoni inline (`reply_markup`).
+   - Validazione rigorosa dell'hostname su domini Amazon/Zalando consentiti.
+   - Normalizzazione Unicode `NFKC` (gestisce font stilizzati come `𝗢𝗙𝗙𝗘𝗥𝗧𝗔`) e rimozione footer spam/disclaimer.
+2. **Risoluzione link, ASIN e CamelCamelCamel (`link_resolver.py`)**:
+   - Risoluzione asincrona degli short-link (`amzn.to`, `amzn.eu`, `amzlink.to`, `a.co`, `zln.do`) con cache TTL.
+   - Estrazione ASIN, rimozione dei parametri/tag affiliati altrui, applicazione opzionale di `AMAZON_AFFILIATE_TAG` (se assente invia link canonico pulito) e generazione automatica del link **CamelCamelCamel**.
+3. **Filtro e Deduplicazione (`filters.py`, `deduplicator.py`)**:
+   - Matching con word-boundary (`\b`) su `KEYWORDS` e `BLACK_LIST` escludendo gli URL.
+   - Deduplicazione in-memory con TTL (24h) pre-LLM (ASIN/product key e hash testo) e post-LLM (con supporto nomi brevi).
+4. **Estrazione LLM multi-provider resiliente (`llm_extractor.py`, `http_client.py`)**:
+   - **Groq (primario)** con rotazione automatica sui modelli free (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`) e **OpenRouter (fallback)** con auto-classificazione `429` (`upstream` 2-4-8-16-32s, `global_rpm`, `daily_rpd`) e quarantena `404`.
+   - Connection pool HTTP condiviso con rigenerazione automatica su connessioni stantie.
+   - `temperature=0.0`, schema JSON coerente (`{"offers": [...]}`) e ricalcolo matematico dello sconto su prezzi validi.
+5. **Comandi Admin privati (`admin_commands.py`, `stats.py`)**:
+   - Comandi accettati in chat privata da `ADMIN_USERNAME` (default `@jiinchuuriki95`) **oppure nei Messaggi Salvati** dal proprietario dello userbot (utile da telefono o Telegram Web): `/info`, `/status`, `/stats`, `/pause`, `/play`, `/keywords`, `/addkw`, `/delkw`, `/addbl`, `/delbl`, `/min_discount`, `/help`.
+6. **Healthcheck reale, `/info` HTTP e Watchdog (`keep_alive_server.py`, `main.py`)**:
+   - Endpoint `GET`/`HEAD` (`/`, `/health`) per Render e UptimeRobot: risponde `200` solo se Telethon è connesso e il worker è attivo, altrimenti `503`.
+   - Endpoint `GET /info`: restituisce JSON leggibile (solo telemetria non sensibile: stato, coda, messaggi `in_flight`, provider, cooldown, statistiche giornaliere) interrogabile da browser/telefono.
+   - `connection_watchdog` con ping MTProto periodico anti-connessioni zombie, riavvio automatico worker e gestione pulita `SIGTERM` per deploy zero-downtime.
 
-Send the following message in any chat where the userbot is present:
+## Requisiti
+- Python 3.12 (fissato in `.python-version`, consigliato per wheel binaria `cryptg`)
+- Credenziali Telegram (`API_ID`, `API_HASH`, `SESSION_STRING`)
+- Almeno un provider LLM configurato (`GROQ_API_KEY` primario e/o `OPENROUTER_API_KEY` fallback)
 
-```text
-activate n0w -superoffers
+## Configurazione
+Copia `.env.example` in `.env` e compila le variabili richieste:
+- `API_ID`, `API_HASH`, `SESSION_STRING`
+- `DESTINATION_GROUP` (es. `-5158189522`)
+- `ADMIN_USERNAME` (default `jiinchuuriki95`) e opzionale `ADMIN_USER_ID`
+- `GROQ_API_KEY`, `GROQ_PRIMARY_MODEL`, `GROQ_FALLBACK_MODELS` (o `GROQ_MODELS`)
+- `OPENROUTER_API_KEY`, `PRIMARY_MODEL`, `FALLBACK_MODELS`, `LLM_TEMPERATURE`
+- `KEYWORDS`, `BLACK_LIST`, `MIN_DISCOUNT_PERCENT`
+- `AMAZON_AFFILIATE_TAG` (opzionale)
+- `BATCH_WINDOW_SECONDS=15.0`, `MAX_BATCH_CHARS=6000` (consigliati per il limite 8k TPM di Groq)
+
+## Deploy su Render (Free Tier 750h/mese) + UptimeRobot
+1. Crea un **Web Service** collegando il repo sul branch `llm-poweredv1.1` con **Root Directory** = `telegram-message-handler`.
+2. **Build Command**: `pip install -r requirements.txt`
+3. **Start Command**: `python main.py`
+4. **Health Check Path**: `/health`
+5. **Variabili d'ambiente su Render**: aggiungi tutte le chiavi del tuo `.env` + `PYTHON_VERSION=3.12.3` (supportato anche da `.python-version`).
+6. **UptimeRobot**: monitor HTTP(s) o Keyword/HEAD ogni 5 minuti sull'URL Render (`/health`). Ricorda che le 750 ore gratuite di Render sono condivise tra tutti i Web Service Free dello stesso account.
+
+## Avvio locale e test
+```bash
+pip install -r requirements.txt
+python main.py
 ```
 
-When enabled:
-
-- Any offer with a discount `>= SUPEROFFERS_PERCDISC` (all percentage can be modified in the code)
-- Bypasses standard keyword restrictions
-- Gets forwarded immediately
-
----
-
-# 🏗️ How does it do it? (Architecture & Patterns)
-
-## 🌀 1. Asynchronous Producer-Consumer Architecture
-
-The system employs an `asyncio.Queue` inside `main.py`.
-
-### Workflow
-
-- Incoming Telegram events act as **Producers**
-- Raw message chunks are pushed into the queue
-- A dedicated `message_worker` acts as the **Consumer**
-- Messages are processed sequentially without blocking the Telegram polling engine
-
----
-
-## ⛓️ 2. Chain of Responsibility Pattern (CoR)
-
-Inside `filters.py`, execution logic is decoupled into atomic handlers:
-
-### Handlers
-
-- **ExtractorHandler**
-  - Parses metadata
-  - Extracts discount information
-
-- **KeywordHandler**
-  - Matches keywords
-  - Detects premium brands
-
-- **EvaluationHandler**
-  - Applies mathematical thresholds
-  - Example:
-    - Standard offers require `>= 50%`
-    - Premium brands require `>= 60%`
-
-- **BlacklistHandler**
-  - Final safety validation
-  - Removes out-of-stock or forbidden offers
-
----
-
-## 🎯 3. Strategy Pattern for Discount Extraction
-
-Discount values can appear in multiple formats on Telegram.
-
-The project uses an `ExtractorStrategy` interface to dynamically switch parsing algorithms at runtime.
-
-### Strategies
-
-#### ExplicitPercentageExtractor
-
-Targets explicit discount patterns such as:
-
-```text
--30%
-Sconto 50%
+Esecuzione test:
+```bash
+pytest tests -v
 ```
-
-Features:
-
-- Context-aware parsing
-- Ignores false positives inside URLs
-
----
-
-#### MathPriceExtractor
-
-Activated when multiple price formats are detected.
-
-Example:
-
-```text
-~~120€~~ 45€
-```
-
-The real discount is calculated mathematically:
-
-\[
-\text{Discount \%} =
-\frac{\text{Old Price} - \text{Current Price}}
-{\text{Old Price}}
-\times 100
-\]
-
----
-
-## 🛠️ 4. Rich Entity Re-hydration
-
-Telegram often hides URLs behind rich text hyperlinks (`MessageEntityTextUrl`).
-
-The userbot:
-
-1. Scans message metadata entities
-2. Reconstructs hidden URLs
-3. Injects links back into their original text location
-4. Validates them against `ALLOWED_DOMAINS`
-
-before continuing the filtering pipeline.
-
----
-
-# 📊 Processing Flow
-
-```text
-[Telegram Message]
-        │
-        ▼
-┌────────────────────────────────────────────────────────┐
-│ 1. Hyperlink Expansion (Metadata → Raw Text)          │
-├────────────────────────────────────────────────────────┤
-│ 2. Multi-Offer Splitting (Smart Buffer Parser)        │
-├────────────────────────────────────────────────────────┤
-│ 3. Store Whitelist Filtering                          │
-│    (Amazon / Zalando / Domain Exclusions)             │
-└────────────────────────┬───────────────────────────────┘
-                         │
-                         ▼
-                (Push to Async Queue)
-                         │
-                         ▼
-┌────────────────────────────────────────────────────────┐
-│ 4. Async Message Worker                               │
-│    (Producer → Consumer Processing)                   │
-└────────────────────────┬───────────────────────────────┘
-                         │
-                         ▼
-                 (Chain of Responsibility)
-                         │
-                         ▼
-┌────────────────────────────────────────────────────────┐
-│ 5. ExtractorHandler                                   │
-│    (Discount Extraction Strategy)                     │
-├────────────────────────────────────────────────────────┤
-│ 6. KeywordHandler                                     │
-│    (Niche / Premium Brand Validation)                 │
-├────────────────────────────────────────────────────────┤
-│ 7. EvaluationHandler                                  │
-│    (Mathematical Threshold Validation)                │
-├────────────────────────────────────────────────────────┤
-│ 8. BlacklistHandler                                   │
-│    (Final Forbidden Word Validation)                  │
-└────────────────────────┬───────────────────────────────┘
-                         │
-                         ▼
-                   [Forward / Drop]
-```
-
----
-
-
-## ✅ Core Design Goals
-
-- Fully asynchronous
-- High-throughput processing
-- Non-blocking Telegram event handling
-- Modular filtering architecture
-- Easily extensible parsing strategies
-- Runtime-configurable filtering logic
-
----
