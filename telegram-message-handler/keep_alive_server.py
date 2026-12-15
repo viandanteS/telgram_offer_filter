@@ -17,25 +17,47 @@ class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
 
-def _make_handler(health_check: HealthCheckFn | None) -> type[http.server.BaseHTTPRequestHandler]:
+def _make_handler(
+    health_check: HealthCheckFn | None,
+    info_provider: HealthCheckFn | None,
+) -> type[http.server.BaseHTTPRequestHandler]:
     class HealthCheckHandler(http.server.BaseHTTPRequestHandler):
-        """Risponde a GET e HEAD (UptimeRobot) riflettendo lo stato reale del servizio."""
+        """Risponde a GET e HEAD (UptimeRobot, Render, /info) riflettendo lo stato reale."""
 
         def setup(self) -> None:
             super().setup()
             self.request.settimeout(5.0)
 
         def _evaluate(self) -> tuple[int, bytes]:
-            if health_check is None:
-                return 200, json.dumps({"status": "ok"}).encode("utf-8")
+            route = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if route == "/info":
+                provider = info_provider or health_check
+                pretty = True
+            else:
+                provider = health_check
+                pretty = False
+
+            if provider is None:
+                payload = {"status": "ok"}
+                body = json.dumps(payload, indent=2 if pretty else None).encode("utf-8")
+                return 200, body
+
             try:
-                healthy, payload = health_check()
+                healthy, payload = provider()
             except Exception as exc:
-                logger.error("Errore durante health_check: %s", exc)
-                return 503, json.dumps({"status": "error", "detail": str(exc)}).encode("utf-8")
+                logger.error("Errore durante endpoint %s: %s", route, exc)
+                err_body = json.dumps(
+                    {"status": "error", "detail": str(exc)},
+                    indent=2 if pretty else None,
+                ).encode("utf-8")
+                return 503, err_body
 
             status_code = 200 if healthy else 503
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(
+                payload,
+                ensure_ascii=False,
+                indent=2 if pretty else None,
+            ).encode("utf-8")
             return status_code, body
 
         def do_GET(self) -> None:
@@ -64,11 +86,12 @@ def _make_handler(health_check: HealthCheckFn | None) -> type[http.server.BaseHT
 def start_web_server(
     *,
     health_check: HealthCheckFn | None = None,
+    info_provider: HealthCheckFn | None = None,
     port: int | None = None,
 ) -> tuple[ReusableThreadingHTTPServer, threading.Thread]:
     """Avvia il server HTTP healthcheck in un thread daemon dedicato."""
     resolved_port = int(os.environ.get("PORT", 8080)) if port is None else port
-    handler_cls = _make_handler(health_check)
+    handler_cls = _make_handler(health_check, info_provider)
     httpd = ReusableThreadingHTTPServer(("", resolved_port), handler_cls)
     actual_port = httpd.server_address[1]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="healthcheck-http")

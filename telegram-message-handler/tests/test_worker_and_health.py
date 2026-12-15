@@ -31,13 +31,20 @@ def test_format_alert_html_escapes_special_chars_and_includes_camel():
     assert "https://it.camelcamelcamel.com/product/B09V3KXJPB" in html_msg
 
 
-def test_keep_alive_server_returns_200_and_503_for_get_and_head():
+def test_keep_alive_server_returns_200_and_503_for_get_head_and_info():
     is_healthy = True
 
     def check():
         return is_healthy, {"status": "ok" if is_healthy else "degraded"}
 
-    httpd, _ = start_web_server(health_check=check, port=0)
+    def info():
+        return is_healthy, {
+            "status": "ok" if is_healthy else "degraded",
+            "in_flight_batch_size": 2,
+            "providers": "Groq",
+        }
+
+    httpd, _ = start_web_server(health_check=check, info_provider=info, port=0)
     port = httpd.server_address[1]
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
@@ -47,6 +54,15 @@ def test_keep_alive_server_returns_200_and_503_for_get_and_head():
         assert resp.status == 200
         conn.close()
 
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", "/info")
+        resp_info = conn.getresponse()
+        body_info = resp_info.read().decode("utf-8")
+        assert resp_info.status == 200
+        assert '"in_flight_batch_size": 2' in body_info
+        assert '"providers": "Groq"' in body_info
+        conn.close()
+
         is_healthy = False
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         conn.request("GET", "/health")
@@ -54,6 +70,13 @@ def test_keep_alive_server_returns_200_and_503_for_get_and_head():
         body2 = resp2.read().decode("utf-8")
         assert resp2.status == 503
         assert "degraded" in body2
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", "/info")
+        resp_info_down = conn.getresponse()
+        resp_info_down.read()
+        assert resp_info_down.status == 503
         conn.close()
     finally:
         httpd.shutdown()
@@ -286,5 +309,77 @@ async def test_worker_retains_batch_until_llm_succeeds_and_merges_queued_message
     worker.cancel()
     with pytest.raises(asyncio.CancelledError):
         await worker
+    await app.link_resolver.close()
+    await app.llm_extractor.close()
+
+
+@pytest.mark.asyncio
+async def test_public_info_excludes_secrets_and_watchdog_restarts_worker_and_detects_zombie_ping():
+    settings = make_test_settings(
+        groq_api_key="gsk_super_secret",
+        openrouter_api_key="sk_or_super_secret",
+        api_hash="secret_api_hash",
+        session_string="secret_session",
+    )
+    connected = True
+    ping_calls = 0
+
+    async def fake_connect():
+        nonlocal connected
+        connected = False  # simula fallimento riconnessione
+
+    async def fake_disconnect():
+        nonlocal connected
+        connected = False
+
+    async def fake_get_me():
+        nonlocal ping_calls
+        ping_calls += 1
+        raise TimeoutError("zombie mtproto socket")
+
+    fake_client = SimpleNamespace(
+        is_connected=lambda: connected,
+        connect=fake_connect,
+        disconnect=fake_disconnect,
+        get_me=fake_get_me,
+        send_message=AsyncMock(),
+    )
+    app = OfferBotApp(
+        settings,
+        client=fake_client,
+        watchdog_interval_seconds=0.02,
+        watchdog_ping_interval_seconds=0.01,
+    )
+    app.in_flight_batch_size = 2
+
+    # 1. get_public_info non espone alcun dato sensibile
+    healthy_before, public_info = app.get_public_info()
+    assert healthy_before is False  # worker_task non ancora avviato
+    serialized = str(public_info)
+    for secret in ("gsk_super_secret", "sk_or_super_secret", "secret_api_hash", "secret_session"):
+        assert secret not in serialized
+    assert public_info["in_flight_batch_size"] == 2
+    assert public_info["providers"] == "Groq (primario) → OpenRouter (fallback)"
+
+    # 2. Watchdog riavvia un worker terminato e poi rileva ping zombie -> unhealthy_fatal dopo 3 tentativi
+    async def dying_worker():
+        raise RuntimeError("boom")
+
+    app.worker_task = asyncio.create_task(dying_worker())
+    await asyncio.sleep(0.01)
+    assert app.worker_task.done()
+
+    watchdog = asyncio.create_task(app.connection_watchdog())
+    await asyncio.wait_for(watchdog, timeout=2.0)
+
+    assert ping_calls >= 1
+    assert app.unhealthy_fatal is True
+    assert app._stop_event.is_set()
+    # Il worker morto è stato sostituito da un nuovo worker vivo prima della chiusura
+    assert app.worker_task is not None and not app.worker_task.done()
+
+    app.worker_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await app.worker_task
     await app.link_resolver.close()
     await app.llm_extractor.close()

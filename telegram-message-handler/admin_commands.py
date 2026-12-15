@@ -24,6 +24,7 @@ class AdminCommandHandler:
         cooldown_tracker: ModelCooldownTracker,
         get_health_info: Callable[[], tuple[bool, dict[str, Any]]],
         queue: asyncio.Queue[str],
+        self_user_id_getter: Callable[[], int | None] | None = None,
     ) -> None:
         self._settings = settings
         self._state = runtime_state
@@ -31,11 +32,19 @@ class AdminCommandHandler:
         self._cooldown = cooldown_tracker
         self._get_health_info = get_health_info
         self._queue = queue
+        self._self_user_id_getter = self_user_id_getter
 
     async def is_authorized_admin(self, event: Any) -> bool:
-        """Verifica che l'evento provenga da chat privata dell'admin configurato."""
+        """
+        Verifica che l'evento provenga da chat privata dell'admin configurato
+        oppure dai Messaggi Salvati del proprietario dello userbot.
+        """
         if not getattr(event, "is_private", False):
             return False
+
+        if getattr(event, "out", False):
+            self_id = self._self_user_id_getter() if self._self_user_id_getter else None
+            return self_id is not None and getattr(event, "chat_id", None) == self_id
 
         sender = await event.get_sender()
         if sender is None:
@@ -75,6 +84,8 @@ class AdminCommandHandler:
     def _dispatch(self, cmd: str, args: str) -> str:
         if cmd == "/status":
             return self._cmd_status()
+        if cmd == "/info":
+            return self._cmd_info()
         if cmd == "/stats":
             return self._cmd_stats()
         if cmd == "/pause":
@@ -100,9 +111,19 @@ class AdminCommandHandler:
             "Usa <code>/help</code> per vedere i comandi disponibili."
         )
 
-    def _cmd_status(self) -> str:
+    def _providers_label(self) -> str:
+        has_groq = bool(self._settings.groq_api_key)
+        has_or = bool(self._settings.openrouter_api_key)
+        if has_groq and has_or:
+            return "Groq (primario) → OpenRouter (fallback)"
+        if has_groq:
+            return "Groq"
+        if has_or:
+            return "OpenRouter"
+        return "Nessuno"
+
+    def _status_context(self) -> tuple[bool, dict[str, Any], str, str, int]:
         healthy, info = self._get_health_info()
-        client_ok = info.get("client_connected", False)
         worker_alive = info.get("worker_alive", False)
         if not worker_alive:
             worker_label = "🔴 Arrestato"
@@ -119,29 +140,49 @@ class AdminCommandHandler:
         else:
             cd_str = "Nessuno"
 
+        in_flight = int(info.get("in_flight_batch_size", 0))
+        return healthy, info, worker_label, cd_str, in_flight
+
+    def _cmd_status(self) -> str:
+        healthy, info, worker_label, cd_str, in_flight = self._status_context()
+        client_ok = info.get("client_connected", False)
         tag_label = "Configurato" if self._settings.amazon_affiliate_tag else "Non configurato (link puliti)"
-        has_groq = bool(self._settings.groq_api_key)
-        has_or = bool(self._settings.openrouter_api_key)
-        if has_groq and has_or:
-            providers_label = "Groq (primario) → OpenRouter (fallback)"
-        elif has_groq:
-            providers_label = "Groq"
-        elif has_or:
-            providers_label = "OpenRouter"
-        else:
-            providers_label = "Nessuno"
         snap = self._stats.snapshot()
 
         return (
             f"<b>📡 STATO SERVIZIO</b> ({'🟢 OK' if healthy else '🔴 Degradato'})\n"
             f"• <b>Client Telegram:</b> {'🟢 Connesso' if client_ok else '🔴 Disconnesso'}\n"
             f"• <b>Worker:</b> {worker_label}\n"
-            f"• <b>Coda messaggi:</b> {self._queue.qsize()} / {self._settings.max_queue_size}\n"
+            f"• <b>Coda messaggi:</b> {self._queue.qsize()} / {self._settings.max_queue_size} "
+            f"(in volo/retry: {in_flight})\n"
             f"• <b>Uptime:</b> {html.escape(snap['uptime'])}\n"
-            f"• <b>Provider LLM:</b> {html.escape(providers_label)}\n"
+            f"• <b>Provider LLM:</b> {html.escape(self._providers_label())}\n"
             f"• <b>Sconto minimo:</b> {self._state.min_discount_percent}%\n"
             f"• <b>Tag affiliato:</b> {tag_label}\n"
             f"• <b>Cooldown 429 attivi:</b> {cd_str}"
+        )
+
+    def _cmd_info(self) -> str:
+        healthy, info, worker_label, cd_str, in_flight = self._status_context()
+        client_ok = info.get("client_connected", False)
+        snap = self._stats.snapshot()
+        return (
+            f"<b>ℹ️ INFO COMPLETA BOT</b> ({'🟢 OK' if healthy else '🔴 Degradato'})\n"
+            f"• <b>Client Telegram:</b> {'🟢 Connesso' if client_ok else '🔴 Disconnesso'} | "
+            f"<b>Worker:</b> {worker_label}\n"
+            f"• <b>Coda:</b> {self._queue.qsize()} / {self._settings.max_queue_size} "
+            f"(in volo/retry: {in_flight})\n"
+            f"• <b>Provider LLM:</b> {html.escape(self._providers_label())}\n"
+            f"• <b>Sconto minimo:</b> {self._state.min_discount_percent}% | "
+            f"<b>Uptime:</b> {html.escape(snap['uptime'])}\n"
+            f"• <b>Cooldown attivi:</b> {cd_str}\n\n"
+            f"<b>📊 Oggi ({html.escape(snap['date'])})</b>\n"
+            f"• <b>Offerte inviate:</b> <b>{snap['offers_sent']}</b> "
+            f"(estratte: {snap['offers_extracted']})\n"
+            f"• <b>Messaggi ricevuti:</b> {snap['messages_received']} | "
+            f"<b>Pre-filter OK:</b> {snap['messages_passed_prefilter']}\n"
+            f"• <b>429:</b> {snap['llm_rate_limits_429']} | <b>Errori LLM:</b> {snap['llm_errors']}\n"
+            f"• <b>Ultima offerta:</b> {html.escape(snap['last_offer_sent_at'])}"
         )
 
     def _cmd_stats(self) -> str:
@@ -250,6 +291,7 @@ class AdminCommandHandler:
     def _cmd_help() -> str:
         return (
             "<b>🤖 COMANDI ADMIN</b>\n"
+            "• <code>/info</code> — Riepilogo completo stato, coda, provider e oggi\n"
             "• <code>/status</code> — Stato client, worker, coda e cooldown\n"
             "• <code>/stats</code> — Rendiconto offerte inviate oggi\n"
             "• <code>/pause</code> — Mette in pausa (accumula in coda)\n"

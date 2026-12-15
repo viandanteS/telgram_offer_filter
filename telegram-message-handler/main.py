@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import signal
 import sys
+import time
 from typing import Any, Awaitable, Callable
 
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.sessions import StringSession
 from telethon.utils import get_peer_id
 
@@ -80,6 +82,7 @@ class OfferBotApp:
         deduplicator: Deduplicator | None = None,
         stats: DailyStats | None = None,
         watchdog_interval_seconds: float = 30.0,
+        watchdog_ping_interval_seconds: float = 300.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
@@ -99,6 +102,7 @@ class OfferBotApp:
         )
         self.message_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=settings.max_queue_size)
         self.client: TelegramClient | None = client
+        self.self_user_id: int | None = None
         self.destination_target: Any = settings.destination_group
         self.destination_peer_id: int | None = (
             settings.destination_group if isinstance(settings.destination_group, int) else None
@@ -109,7 +113,9 @@ class OfferBotApp:
         self.unhealthy_fatal: bool = False
         self.in_flight_batch_size: int = 0
         self._watchdog_interval = watchdog_interval_seconds
+        self._watchdog_ping_interval = watchdog_ping_interval_seconds
         self._sleep = sleep_fn
+        self._stop_event = asyncio.Event()
 
         self.admin_handler = AdminCommandHandler(
             settings=settings,
@@ -118,6 +124,7 @@ class OfferBotApp:
             cooldown_tracker=self.llm_extractor.cooldown_tracker,
             get_health_info=self.get_health_status,
             queue=self.message_queue,
+            self_user_id_getter=lambda: self.self_user_id,
         )
 
     def get_health_status(self) -> tuple[bool, dict[str, Any]]:
@@ -130,8 +137,29 @@ class OfferBotApp:
             "worker_alive": worker_alive,
             "paused": self.runtime_state.is_paused,
             "queue_size": self.message_queue.qsize(),
+            "in_flight_batch_size": self.in_flight_batch_size,
             "fatal": self.unhealthy_fatal,
         }
+
+    def get_public_info(self) -> tuple[bool, dict[str, Any]]:
+        """Telemetria non sensibile per endpoint HTTP GET /info."""
+        healthy, health = self.get_health_status()
+        return healthy, {
+            **health,
+            "max_queue_size": self.settings.max_queue_size,
+            "providers": self.llm_extractor.configured_providers_summary(),
+            "min_discount_percent": self.runtime_state.min_discount_percent,
+            "active_cooldowns": self.llm_extractor.cooldown_tracker.active_cooldowns(),
+            "daily_stats": self.stats.snapshot(),
+        }
+
+    async def handle_outgoing_admin_message(self, event: Any) -> None:
+        """Consente al proprietario dello userbot di usare comandi /info, /status ecc. nei Messaggi Salvati."""
+        if not getattr(event, "is_private", False):
+            return
+        if self.self_user_id is None or getattr(event, "chat_id", None) != self.self_user_id:
+            return
+        await self.admin_handler.handle_event(event)
 
     def _is_destination_chat(self, chat_id: int | None) -> bool:
         if chat_id is None:
@@ -167,8 +195,8 @@ class OfferBotApp:
             return
 
         if not self.offer_filter.pre_filter(sanitized):
-            snippet = sanitized.replace("\n", " ")[:60]
-            logger.info("🚫 Messaggio scartato dal pre_filter: '%s...'", snippet)
+            snippet = sanitized.replace("\n", " ")[:90]
+            logger.info("🚫 Scartato dal pre_filter: '%s...'", snippet)
             return
 
         self.stats.record_prefilter_passed()
@@ -181,12 +209,12 @@ class OfferBotApp:
         is_dup, dup_reason = self.deduplicator.is_pre_llm_duplicate(cleaned_text, product_keys)
         if is_dup:
             self.stats.record_pre_llm_dedup()
-            logger.info("♻️ Messaggio scartato pre-LLM (%s).", dup_reason)
+            logger.info("♻️ Scartato pre-LLM (%s).", dup_reason)
             return
 
         try:
             self.message_queue.put_nowait(cleaned_text)
-            logger.info("✅ Messaggio accodato (coda=%d).", self.message_queue.qsize())
+            logger.info("✅ Accodato (coda=%d).", self.message_queue.qsize())
         except asyncio.QueueFull:
             logger.warning(
                 "⚠️ Coda piena (%d/%d): messaggio scartato per evitare OOM.",
@@ -414,16 +442,62 @@ class OfferBotApp:
             logger.warning("Impossibile pre-risolvere DESTINATION_GROUP (%s); uso valore configurato.", exc)
 
     async def connection_watchdog(self) -> None:
-        """Verifica periodicamente la connessione Telethon ed esce se irrecuperabile."""
+        """
+        Monitora connessione MTProto (incluso ping anti-zombie) e salute del worker.
+        Riavvia il worker se termina inaspettatamente e forza l'uscita se irrecuperabile.
+        """
         consecutive_failures = 0
-        while True:
-            await asyncio.sleep(self._watchdog_interval)
+        worker_restarts = 0
+        last_ping = time.monotonic()
+
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self._watchdog_interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            if self.worker_task is not None and self.worker_task.done() and not self._stop_event.is_set():
+                try:
+                    worker_exc = self.worker_task.exception()
+                except asyncio.CancelledError:
+                    worker_exc = None
+
+                worker_restarts += 1
+                logger.error(
+                    "Watchdog: offer-worker terminato inaspettatamente (%s). Riavvio %d/3.",
+                    worker_exc,
+                    worker_restarts,
+                )
+                if worker_restarts > 3:
+                    logger.critical("Watchdog: worker riavviato troppe volte. Arresto forzato.")
+                    self.unhealthy_fatal = True
+                    self._stop_event.set()
+                    return
+                self.worker_task = asyncio.create_task(self.message_worker(), name="offer-worker")
+
             if self.client is None:
                 continue
 
             if self.client.is_connected():
-                consecutive_failures = 0
-                continue
+                if time.monotonic() - last_ping >= self._watchdog_ping_interval:
+                    try:
+                        await asyncio.wait_for(self.client.get_me(), timeout=15.0)
+                        last_ping = time.monotonic()
+                        consecutive_failures = 0
+                        continue
+                    except Exception as exc:
+                        logger.warning(
+                            "Watchdog: ping MTProto fallito (%s); forzo riconnessione.",
+                            exc,
+                        )
+                        try:
+                            await self.client.disconnect()
+                        except Exception:
+                            pass
+                else:
+                    consecutive_failures = 0
+                    continue
 
             consecutive_failures += 1
             logger.warning(
@@ -434,6 +508,7 @@ class OfferBotApp:
                 await self.client.connect()
                 if self.client.is_connected():
                     consecutive_failures = 0
+                    last_ping = time.monotonic()
                     logger.info("Watchdog: connessione Telegram ripristinata.")
                     continue
             except Exception as exc:
@@ -444,6 +519,7 @@ class OfferBotApp:
                     "Watchdog: impossibile ripristinare la connessione dopo 3 tentativi. Arresto forzato."
                 )
                 self.unhealthy_fatal = True
+                self._stop_event.set()
                 try:
                     await self.client.disconnect()
                 except Exception:
@@ -451,7 +527,7 @@ class OfferBotApp:
                 return
 
     async def run(self) -> None:
-        """Avvia client Telegram, server healthcheck, worker e watchdog."""
+        """Avvia client Telegram, worker, watchdog, server healthcheck e gestisce SIGTERM."""
         self.settings.validate_required()
 
         if self.client is None:
@@ -462,19 +538,75 @@ class OfferBotApp:
                 catch_up=True,
             )
 
-        self.http_server, _ = start_web_server(health_check=self.get_health_status)
         self.client.add_event_handler(self.handle_incoming_message, events.NewMessage(incoming=True))
+        self.client.add_event_handler(self.handle_outgoing_admin_message, events.NewMessage(outgoing=True))
+
+        loop = asyncio.get_running_loop()
+        registered_signals: list[int] = []
+
+        def _on_shutdown_signal(sig_name: str) -> None:
+            logger.info("Ricevuto segnale %s: arresto pulito in corso...", sig_name)
+            self._stop_event.set()
+            if self.client is not None and self.client.is_connected():
+                loop.create_task(self.client.disconnect())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _on_shutdown_signal, sig.name)
+                registered_signals.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
 
         try:
             await self.client.start()
+            me = await self.client.get_me()
+            self.self_user_id = getattr(me, "id", None)
             await self._resolve_destination_entity()
             self.worker_task = asyncio.create_task(self.message_worker(), name="offer-worker")
             self.watchdog_task = asyncio.create_task(self.connection_watchdog(), name="tg-watchdog")
+            self.http_server, _ = start_web_server(
+                health_check=self.get_health_status,
+                info_provider=self.get_public_info,
+            )
             logger.info("Gestore Messaggi Telegram avviato con successo e in ascolto!")
-            await self.client.run_until_disconnected()
+
+            disconnect_task = asyncio.create_task(
+                self.client.run_until_disconnected(),
+                name="tg-run-loop",
+            )
+            stop_wait_task = asyncio.create_task(self._stop_event.wait(), name="stop-wait")
+            done, pending = await asyncio.wait(
+                {disconnect_task, stop_wait_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            for task in done:
+                if task is disconnect_task:
+                    try:
+                        task.result()
+                    except AuthKeyDuplicatedError:
+                        logger.critical(
+                            "AuthKeyDuplicatedError: la SESSION_STRING è usata contemporaneamente da "
+                            "un'altra istanza. Arresto servizio."
+                        )
+                        self.unhealthy_fatal = True
+                        raise
+
             if self.unhealthy_fatal:
-                raise RuntimeError("Client Telegram disconnesso in modo irrecuperabile.")
+                raise RuntimeError("Client Telegram o worker in stato fatale irrecuperabile.")
         finally:
+            self._stop_event.set()
+            for sig in registered_signals:
+                try:
+                    loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError):
+                    pass
+
             for task in (self.worker_task, self.watchdog_task):
                 if task is not None and not task.done():
                     task.cancel()

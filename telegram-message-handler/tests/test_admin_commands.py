@@ -13,8 +13,19 @@ from conftest import make_test_settings
 
 
 class FakeEvent:
-    def __init__(self, text: str, username: str | None, *, is_private: bool = True, user_id: int = 1):
+    def __init__(
+        self,
+        text: str,
+        username: str | None,
+        *,
+        is_private: bool = True,
+        user_id: int = 1,
+        out: bool = False,
+        chat_id: int = 1,
+    ):
         self.is_private = is_private
+        self.out = out
+        self.chat_id = chat_id
         self.message = SimpleNamespace(message=text)
         self._sender = SimpleNamespace(username=username, id=user_id)
         self.replies: list[tuple[str, dict]] = []
@@ -26,7 +37,7 @@ class FakeEvent:
         self.replies.append((text, kwargs))
 
 
-def _make_handler():
+def _make_handler(*, self_user_id: int | None = 999, in_flight: int = 2):
     settings = make_test_settings(admin_username="jiinchuuriki95")
     state = RuntimeState.from_settings(settings)
     stats = DailyStats()
@@ -38,15 +49,23 @@ def _make_handler():
         runtime_state=state,
         stats=stats,
         cooldown_tracker=cooldown,
-        get_health_info=lambda: (True, {"client_connected": True, "worker_alive": True}),
+        get_health_info=lambda: (
+            True,
+            {
+                "client_connected": True,
+                "worker_alive": True,
+                "in_flight_batch_size": in_flight,
+            },
+        ),
         queue=queue,
+        self_user_id_getter=lambda: self_user_id,
     )
     return handler, state
 
 
 @pytest.mark.asyncio
-async def test_admin_commands_authorized_only_for_jiinchuuriki95_in_dm():
-    handler, _ = _make_handler()
+async def test_admin_commands_authorized_for_jiinchuuriki95_and_saved_messages():
+    handler, _ = _make_handler(self_user_id=999, in_flight=3)
 
     # Altro utente -> rifiutato
     ev_other = FakeEvent("/status", "altro_utente", is_private=True)
@@ -58,12 +77,31 @@ async def test_admin_commands_authorized_only_for_jiinchuuriki95_in_dm():
     assert await handler.handle_event(ev_group) is False
     assert ev_group.replies == []
 
-    # Admin autorizzato in privato -> accettato
+    # Messaggio in uscita verso altra chat privata -> rifiutato
+    ev_out_other = FakeEvent("/info", "me", is_private=True, out=True, chat_id=12345)
+    assert await handler.handle_event(ev_out_other) is False
+    assert ev_out_other.replies == []
+
+    # Admin autorizzato in privato -> accettato e mostra in_flight_batch_size
     ev_admin = FakeEvent("/status", "Jiinchuuriki95", is_private=True)
     assert await handler.handle_event(ev_admin) is True
     assert len(ev_admin.replies) == 1
     assert "Client Telegram:" in ev_admin.replies[0][0]
     assert "Worker:" in ev_admin.replies[0][0]
+    assert "(in volo/retry: 3)" in ev_admin.replies[0][0]
+
+    # Proprietario nei Messaggi Salvati (out=True, chat_id == self_user_id) -> /info accettato!
+    ev_saved = FakeEvent("/info", None, is_private=True, out=True, chat_id=999)
+    assert await handler.handle_event(ev_saved) is True
+    assert len(ev_saved.replies) == 1
+    assert "INFO COMPLETA BOT" in ev_saved.replies[0][0]
+    assert "(in volo/retry: 3)" in ev_saved.replies[0][0]
+    assert "Offerte inviate:" in ev_saved.replies[0][0]
+
+    # Risposta non-comando nei Messaggi Salvati -> ignorata (nessun loop)
+    ev_saved_reply = FakeEvent("INFO COMPLETA BOT ...", None, is_private=True, out=True, chat_id=999)
+    assert await handler.handle_event(ev_saved_reply) is False
+    assert ev_saved_reply.replies == []
 
 
 @pytest.mark.asyncio
