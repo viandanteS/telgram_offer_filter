@@ -110,8 +110,13 @@ async def test_admin_commands_pause_play_stats_keywords_min_discount():
 
     ev_stats = FakeEvent("/stats", "jiinchuuriki95")
     assert await handler.handle_event(ev_stats) is True
-    assert "Offerte inviate oggi:" in ev_stats.replies[0][0]
-    assert "<b>1</b>" in ev_stats.replies[0][0]
+    stats_reply = ev_stats.replies[0][0]
+    assert "Offerte inviate oggi:" in stats_reply
+    assert "<b>1</b>" in stats_reply
+    assert "Prodotti estratti dall'LLM (grezzi):" in stats_reply
+    assert "Offerte valide (post-filtro):" in stats_reply
+    assert "Scartati post-LLM:" in stats_reply
+    assert "Messaggi inviati a LLM:" in stats_reply
 
     ev_pause = FakeEvent("/pause", "jiinchuuriki95")
     assert await handler.handle_event(ev_pause) is True

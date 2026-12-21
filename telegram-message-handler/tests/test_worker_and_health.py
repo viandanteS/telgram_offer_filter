@@ -305,6 +305,8 @@ async def test_worker_retains_batch_until_llm_succeeds_and_merges_queued_message
     assert "Messaggio 1 importante" in attempts[2]
     assert fake_client.send_message.await_count == 1
     assert app.in_flight_batch_size == 0
+    assert app.stats.llm_batches_sent == 3
+    assert app.stats.messages_sent_to_llm == 2
 
     worker.cancel()
     with pytest.raises(asyncio.CancelledError):

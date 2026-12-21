@@ -645,10 +645,12 @@ class LLMExtractor:
             )
 
     async def _normalize_and_validate(self, raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._stats.record_llm_raw_products(len(raw_items))
         validated: list[dict[str, Any]] = []
         for item in raw_items:
             raw_name = item.get("product_name")
             if not isinstance(raw_name, str) or not raw_name.strip():
+                self._stats.record_offer_rejected("other")
                 continue
             product_name = raw_name.strip()
 
@@ -657,6 +659,7 @@ class LLMExtractor:
             disc_percent = parse_discount(item.get("discount_percentage"))
 
             if full_price > 0 and disc_price > full_price:
+                self._stats.record_offer_rejected("other")
                 logger.info(
                     "Scartato prodotto '%s' per prezzi invertiti (scontato %.2f > listino %.2f).",
                     product_name,
@@ -670,6 +673,7 @@ class LLMExtractor:
                 disc_percent = round(((full_price - disc_price) / full_price) * 100)
 
             if disc_percent < 0 or disc_percent > 99:
+                self._stats.record_offer_rejected("other")
                 logger.info(
                     "Scartato prodotto '%s' per percentuale anomala (%s%%).",
                     product_name,
@@ -715,6 +719,16 @@ class LLMExtractor:
 
             is_valid, reason = self._offer_filter.is_valid_offer(offer)
             if not is_valid:
+                reason_lower = (reason or "").lower()
+                if "sconto" in reason_lower:
+                    category = "discount"
+                elif "blacklist" in reason_lower:
+                    category = "blacklist"
+                elif "keyword" in reason_lower:
+                    category = "keyword"
+                else:
+                    category = "other"
+                self._stats.record_offer_rejected(category)
                 logger.info("Scartato prodotto '%s': %s", product_name, reason)
                 continue
 

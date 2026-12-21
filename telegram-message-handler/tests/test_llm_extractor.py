@@ -130,9 +130,53 @@ async def test_llm_extractor_recalculates_clickbait_discount_and_sets_temperatur
     assert offers[0]["discount_percentage"] == 60
     assert offers[0]["link"] == "https://www.amazon.it/dp/B08N5WRWNW"
     assert offers[0]["camel_url"] == "https://it.camelcamelcamel.com/product/B08N5WRWNW"
+    assert stats.llm_raw_products == 2
+    assert stats.offers_rejected_discount == 1
+    assert stats.offers_rejected_keyword == 0
+    assert stats.offers_rejected_blacklist == 0
+    assert stats.offers_rejected_other == 0
 
     await extractor.close()
     await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_extractor_tracks_rejection_reasons():
+    payload = {
+        "offers": [
+            {"product_name": "Giacca Columbia 30", "full_price": 100.0, "discounted_price": 70.0, "discount_percentage": 30, "brand": "Columbia", "link": None},
+            {"product_name": "Cover Spigen Ultra", "full_price": 50.0, "discounted_price": 10.0, "discount_percentage": 80, "brand": "Spigen", "link": None},
+            {"product_name": "Nike Air scaduta", "full_price": 100.0, "discounted_price": 30.0, "discount_percentage": 70, "brand": "Nike", "link": None},
+            {"product_name": "Nike Prezzi Invertiti", "full_price": 50.0, "discounted_price": 80.0, "discount_percentage": 60, "brand": "Nike", "link": None},
+            {"product_name": "", "full_price": 100.0, "discounted_price": 20.0, "discount_percentage": 80, "brand": "Nike", "link": None},
+            {"product_name": "Nike Felpa OK", "full_price": 100.0, "discounted_price": 40.0, "discount_percentage": 60, "brand": "Nike", "link": None},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    http_mgr = HttpClientManager()
+    http_mgr._build_client = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))  # type: ignore[method-assign]
+    settings = make_test_settings(primary_model="openrouter/free", fallback_models=[])
+    stats = DailyStats()
+    extractor = LLMExtractor(
+        settings=settings,
+        offer_filter=OfferFilter(RuntimeState.from_settings(settings)),
+        link_resolver=LinkResolver(),
+        stats=stats,
+        http_manager=http_mgr,
+    )
+
+    offers = await extractor.extract_offers("batch")
+    assert len(offers) == 1
+    assert offers[0]["product_name"] == "Nike Felpa OK"
+    assert stats.llm_raw_products == 6
+    assert stats.offers_rejected_discount == 1
+    assert stats.offers_rejected_keyword == 1
+    assert stats.offers_rejected_blacklist == 1
+    assert stats.offers_rejected_other == 2
+    await extractor.close()
 
 
 @pytest.mark.asyncio

@@ -268,6 +268,7 @@ class OfferBotApp:
         self.stats.record_llm_batch()
 
         offers = await self.llm_extractor.extract_offers(combined_text)
+        self.stats.record_messages_sent_to_llm(len(messages))
         self.stats.record_offers_extracted(len(offers))
         if not offers:
             logger.info("ℹ️ Nessuna offerta valida rilevata dall'LLM per questo batch.")
